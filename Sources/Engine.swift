@@ -30,7 +30,8 @@ enum SortKey: UInt8, CaseIterable {
     case name = 0, path, size, modified, created
 }
 
-struct FileRow: Equatable {
+/// One row of the index's answer. (Not `FileRow`: that is the shared Finder-style file row, Sources/Shared/FileRow.swift.)
+struct ResultRow: Equatable {
     let path: String
     let size: Int64
     let mtime: UInt32
@@ -166,18 +167,18 @@ final class Engine {
         sift_results_sort(raw, results.raw, key.rawValue, descending)
     }
 
-    func rows(_ results: ResultSet, start: Int, count: Int) -> [FileRow] {
+    func rows(_ results: ResultSet, start: Int, count: Int) -> [ResultRow] {
         guard start < results.count, count > 0 else { return [] }
         let n = min(count, results.count - start)
         var buffer = [SiftRow](repeating: SiftRow(), count: n)
         let written = Int(buffer.withUnsafeMutableBufferPointer {
             sift_results_rows(raw, results.raw, UInt64(start), UInt64(n), $0.baseAddress)
         })
-        var out: [FileRow] = []
+        var out: [ResultRow] = []
         out.reserveCapacity(written)
         for i in 0..<written {
             let r = buffer[i]
-            out.append(FileRow(
+            out.append(ResultRow(
                 path: r.path.map { String(cString: $0) } ?? "",
                 size: r.size, mtime: r.mtime, ctime: r.ctime, kind: r.kind, known: r.state == 0))
         }

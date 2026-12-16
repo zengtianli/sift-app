@@ -13,6 +13,26 @@ final class AppLifecycleUI: NSObject {
     /// window is first opened. `willShow` runs each time it opens, so the product can refresh its controls.
     var productGroups: (() -> [NSView])?
     var willShow: (() -> Void)?
+    /// An address field for the release source, on the 软件更新 › 发行来源与检查记录 row, only when the product sets this
+    /// (before the window is first opened). One window says where updates come from in one place (本人 2026-12-01
+    /// 「同一项在一个窗口里只出现一次」): a product that lets the user type an HTTPS manifest address passes it here
+    /// and keeps no 发行源 group of its own. The field reads and writes the product's own preference key, so an address
+    /// saved by an earlier build stays exactly as it was; blank is the product's built-in source (what its
+    /// `updateSource` falls back to), and the channel pop-up beside it keeps working for a private iCloud source.
+    struct FeedAddress {
+        let defaults: UserDefaults
+        let key: String
+        let placeholder: String
+        /// Throws for an address the product does not take: its message is shown on this row, nothing is saved.
+        let validate: (String) throws -> Void
+        /// Runs after an address (or blank) is saved: the product installs its update source again.
+        let changed: () -> Void
+    }
+    var feedAddress: FeedAddress?
+    /// Finds the address field in the window's view tree (self-tests read what the window shows).
+    static let feedAddressID = NSUserInterfaceItemIdentifier("appLifecycle.feedAddress")
+    /// What the address field shows now; nil when the product passed no `feedAddress`.
+    var feedAddressText: String? { feedAddress == nil ? nil : feedField.stringValue }
     private var productName = "App"
     private var configuration: AppConfiguration?
     private var source: AppUpdateSource = .privateCloud(channel: "private")
@@ -42,6 +62,8 @@ final class AppLifecycleUI: NSObject {
     private let intervalPopup = NSPopUpButton()
     private let channelPopup = NSPopUpButton()
     private let updateDetails = AppLifecycleUI.detailLabel()
+    private let feedField = NSTextField()
+    private var feedStored: String?
     private let language = LifecycleLanguageRow()
     private let cancelButton = NSButton(title:LifecycleText.pick("Cancel Download/Verification", "取消下载/验证"),target:nil,action:nil)
     private let notesButton = NSButton(title:LifecycleText.pick("What's New…", "更新内容…"),target:nil,action:nil)
@@ -56,6 +78,8 @@ final class AppLifecycleUI: NSObject {
         instance.productName = name
         instance.configuration = configuration
         instance.source = updateSource
+        // The product installs again when its release source address changed (typed here, a command, an import).
+        if instance.feedAddress != nil { if instance.controller != nil { instance.refreshUpdateOptions() } else { instance.refreshFeedAddress() } }
         instance.automaticDisabled = !startConfiguration || ProcessInfo.processInfo.environment["APP_LIFECYCLE_SUPPORT_DIR"] != nil || NSApp.activationPolicy() == .prohibited
         if startConfiguration { configuration?.start() }
         if instance.observers.isEmpty {
@@ -68,6 +92,7 @@ final class AppLifecycleUI: NSObject {
         instance.attachMenu()
         instance.keepMenuAttached()
         instance.scheduleAutomaticChecks()
+        LifecycleLanguage.follow()
         if instance.observers.count < 4 {
             instance.observers.append(DistributedNotificationCenter.default().addObserver(forName:Notification.Name("cyou.tianli.update-options." + instance.bundleID),object:nil,queue:.main) { _ in shared.refreshUpdateOptions();shared.scheduleAutomaticChecks() })
         }
@@ -79,8 +104,10 @@ final class AppLifecycleUI: NSObject {
     // rebuilds the menu. A product never hand-writes that item:
     //   · no settings page of its own → nothing to call; ⌘, opens this shared window (language row first).
     //   · its own settings page → `AppLifecycleUI.useSettings { open it }` once at launch; ⌘, opens that page, and this
-    //     window stays reachable as 配置与更新… (no shortcut). That page puts the language row first
-    //     (`LifecycleLanguageRow.group()` in AppKit, `LifecycleLanguagePicker()` in SwiftUI).
+    //     window stays reachable as 配置与更新… (no shortcut). One window holds one language row (本人 2026-12-01, Sift
+    //     showed two): a page in a window of its own puts the row first (`LifecycleLanguageRow.group()` in AppKit,
+    //     `LifecycleLanguagePicker()` in SwiftUI); a page shown inside this window (`productGroups`, opened with
+    //     `shared.show()`) adds none, because this window's first group already is that row.
     //   · a menu bar panel or status menu → `AppLifecycleUI.statusMenuItems()` (设置… ⌘,, 检查更新…; 配置与更新… too when
     //     the product has its own page), or just `settingsMenuItem()` for a single 设置… button.
     //   · never add `menuItems()` to the app menu by hand: the shared layer then sees its items and does not bind ⌘,.
@@ -190,6 +217,7 @@ final class AppLifecycleUI: NSObject {
 
     func show() {
         makeWindow()
+        language.refresh()
         refreshConfiguration()
         willShow?()
         refreshUpdateOptions()
@@ -294,11 +322,11 @@ final class AppLifecycleUI: NSObject {
                     self.notesButton.isEnabled = true
                     self.skipButton.isEnabled = release.isNewer(than:self.currentVersion,build:self.currentBuild)
                     if release.isNewer(than: self.currentVersion, build: self.currentBuild) {
-                        self.status.stringValue = LifecycleText.pick("Version \(release.version) (\(release.build)) is available; you have \(self.currentVersion) (\(self.currentBuild)). Updating keeps this Mac's settings.", "有新版 \(release.version) (\(release.build))，当前 \(self.currentVersion) (\(self.currentBuild))。升级会保留本机配置。")
+                        self.status.stringValue = LifecycleText.pick("Version \(release.label) is available; you have \(self.currentVersion) (\(self.currentBuild)). Updating keeps this Mac's settings.", "有新版 \(release.label)，当前 \(self.currentVersion) (\(self.currentBuild))。升级会保留本机配置。")
                         self.installButton.isHidden = release.downloadURL == nil
                         self.installButton.title = AppUpgradeInstaller.supportsReplacement(release: release, currentBundle: Bundle.main.bundleURL) ? LifecycleText.pick("Update to New Version…", "升级到新版…") : LifecycleText.pick("Download New Version…", "下载新版…")
-                    } else if AppVersion.compare(self.currentVersion, release.version) == .orderedDescending || (AppVersion.compare(self.currentVersion,release.version) == .orderedSame && AppVersion.compare(self.currentBuild,release.build) == .orderedDescending) {
-                        self.status.stringValue = LifecycleText.pick("You have \(self.currentVersion) (\(self.currentBuild)); this channel's release is \(release.version) (\(release.build)).", "当前 \(self.currentVersion) (\(self.currentBuild))；此渠道正式发行版本为 \(release.version) (\(release.build))。")
+                    } else if release.isOlder(than: self.currentVersion, build: self.currentBuild) {
+                        self.status.stringValue = LifecycleText.pick("You have \(self.currentVersion) (\(self.currentBuild)); this channel's release is \(release.label).", "当前 \(self.currentVersion) (\(self.currentBuild))；此渠道正式发行版本为 \(release.label)。")
                     } else { self.status.stringValue = LifecycleText.pick("You have the latest version on this channel: \(self.currentVersion) (\(self.currentBuild)).", "当前已是此渠道最新版：\(self.currentVersion) (\(self.currentBuild))。") }
                     if !present,release.isNewer(than:self.currentVersion,build:self.currentBuild) {
                         let options = AppUpdatePreferences.options(self.bundleID)
@@ -332,7 +360,26 @@ final class AppLifecycleUI: NSObject {
            !NSApp.isActive,canInstallUpdate?() ?? true { replacePrepared(prepared);return }
         if AppUpdatePreferences.due(bundleID) { checkForUpdates(present:false) }
     }
+    /// The field shows the saved address. While the user is typing in it, only an address saved meanwhile replaces the text.
+    private func refreshFeedAddress() {
+        guard let feedAddress else { return }
+        let stored = feedAddress.defaults.string(forKey: feedAddress.key) ?? ""
+        if stored != feedStored || feedField.currentEditor() == nil { feedField.stringValue = stored }
+        feedStored = stored
+    }
+    @objc private func changedFeedAddress() {
+        guard let feedAddress else { return }
+        let value = feedField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        do {
+            try feedAddress.validate(value)
+            feedAddress.defaults.set(value, forKey: feedAddress.key); feedAddress.defaults.synchronize()
+            feedField.stringValue = value; feedStored = value
+            feedAddress.changed()
+            refreshUpdateOptions()
+        } catch { updateDetails.stringValue = LifecycleText.display(error.localizedDescription) }
+    }
     private func refreshUpdateOptions() {
+        refreshFeedAddress()
         let options = AppUpdatePreferences.options(bundleID)
         let currentSource = AppUpdatePreferences.describe(AppUpdatePreferences.source(source,bundleID))
         if let old = effectiveSourceDescription,old != currentSource {
@@ -351,7 +398,7 @@ final class AppLifecycleUI: NSObject {
                let entries = try? FileManager.default.contentsOfDirectory(at:directory,includingPropertiesForKeys:nil) { entries.filter{AppUpdatePreferences.validChannel($0.lastPathComponent)}.forEach{channels.insert($0.lastPathComponent)} }
             channelPopup.addItems(withTitles:channels.sorted());channelPopup.selectItem(withTitle:options.channel ?? base);channelPopup.isEnabled = true
         } else { channelPopup.addItem(withTitle:LifecycleText.pick("Set by release source", "由发行源决定"));channelPopup.isEnabled = false }
-        let state = AppUpdatePreferences.defaults(bundleID).dictionary(forKey:"appUpdateState") ?? [:]
+        let state = AppUpdatePreferences.value("appUpdateState",bundleID) as? [String:Any] ?? [:]
         let time = (state["last_success_at"] as? Double).map{DateFormatter.localizedString(from:Date(timeIntervalSince1970:$0),dateStyle:.short,timeStyle:.short)} ?? LifecycleText.pick("No successful check yet", "尚未成功检查")
         updateDetails.stringValue = LifecycleText.display(AppUpdatePreferences.describe(AppUpdatePreferences.source(source,bundleID))) + LifecycleText.pick(" · Last success: ", " · 上次成功：") + time + ((state["last_error"] as? String).flatMap{$0.isEmpty ? nil : " · " + LifecycleText.display($0)} ?? "")
         if let release { skipButton.title = options.skippedBuild == releaseKey(release) ? LifecycleText.pick("Stop Skipping", "不再跳过") : LifecycleText.pick("Skip Version", "跳过此版") }
@@ -457,9 +504,24 @@ final class AppLifecycleUI: NSObject {
         }
         let actions = NSStackView(views: [spinner, updateButton, installButton]); actions.spacing = 8
         let extras = NSStackView(views:[notesButton,skipButton,remindButton]);extras.spacing = 6
+        // Where updates come from is said once, on this row; a product's address field (`feedAddress`) sits under it, full width.
+        var sourceRow = Self.row(LifecycleText.pick("Release source and check history", "发行来源与检查记录"),detail:updateDetails,accessory:channelPopup)
+        if let feedAddress {
+            feedField.placeholderString = feedAddress.placeholder;feedField.identifier = Self.feedAddressID
+            feedField.setAccessibilityLabel(LifecycleText.pick("Release source address", "发行源地址"))
+            feedField.cell?.wraps = false;feedField.cell?.isScrollable = true
+            feedField.target = self;feedField.action = #selector(changedFeedAddress)
+            let address = NSView();feedField.translatesAutoresizingMaskIntoConstraints = false;address.addSubview(feedField)
+            (sourceRow as? NSStackView)?.edgeInsets.bottom = 8
+            let block = NSStackView(views:[sourceRow,address]);block.orientation = .vertical;block.alignment = .leading;block.spacing = 0
+            NSLayoutConstraint.activate([sourceRow.widthAnchor.constraint(equalTo:block.widthAnchor),address.widthAnchor.constraint(equalTo:block.widthAnchor),
+                feedField.leadingAnchor.constraint(equalTo:address.leadingAnchor,constant:14),feedField.trailingAnchor.constraint(equalTo:address.trailingAnchor,constant:-14),
+                feedField.topAnchor.constraint(equalTo:address.topAnchor),feedField.bottomAnchor.constraint(equalTo:address.bottomAnchor,constant:-12)])
+            sourceRow = block
+        }
         groups.append(Self.group(LifecycleText.pick("Software Update", "软件更新"), rows: [
             Self.row(LifecycleText.pick("Current version ", "当前版本 ") + "\(currentVersion) (\(currentBuild))", detail: status, accessory: actions),
-            Self.row(LifecycleText.pick("Release source and check history", "发行来源与检查记录"),detail:updateDetails,accessory:channelPopup),
+            sourceRow,
             Self.row(LifecycleText.pick("Check for updates automatically", "自动检查更新"),detail:Self.detailLabel(LifecycleText.pick("Off means no polling; on reads this release source at the chosen interval.", "关闭时不轮询；开启后按所选间隔读取此发行源。")),accessory:checkToggle),
             Self.row(LifecycleText.pick("Check interval", "检查间隔"),accessory:intervalPopup),
             Self.row(LifecycleText.pick("Download new versions automatically", "自动下载新版"),detail:Self.detailLabel(LifecycleText.pick("Only downloads and verifies, never replaces on its own; verified downloads stay on this Mac.", "只下载并验证，不自行替换；已验证的下载留在本机。")),accessory:downloadToggle),
@@ -1294,14 +1356,16 @@ final class MenuBarHotKey: NSObject {
         if keep { register() } else { set(chord) }
     }
 }
-/// The 界面语言 row — the one implementation every settings page uses: the shared window, and a product's own AppKit
-/// settings page via `LifecycleLanguageRow.group()` (put it first). SwiftUI pages use `LifecycleLanguagePicker`.
+/// The 界面语言 row — the one implementation every settings page uses: the shared window, and a product's AppKit
+/// settings page in a window of its own via `LifecycleLanguageRow.group()` (put it first). SwiftUI pages use
+/// `LifecycleLanguagePicker`. A page embedded in the shared window (`productGroups`) does not add one: one window, one row.
 final class LifecycleLanguageRow: NSObject {
     let popup = NSPopUpButton()
     let note = AppLifecycleUI.detailLabel()
     let reopen = NSButton(title: LifecycleText.pick("Reopen Now", "立即重新打开"), target: nil, action: nil)
     /// The finished row (title, note, picker and Reopen Now); it keeps this controller alive.
     private(set) var row: NSView = NSView()
+    private var observer: NSObjectProtocol?
 
     override init() {
         super.init()
@@ -1313,8 +1377,11 @@ final class LifecycleLanguageRow: NSObject {
         let built = AppLifecycleUI.row(LifecycleText.pick("App language", "界面语言"), detail: note, accessory: controls)
         objc_setAssociatedObject(built, Unmanaged.passUnretained(self).toOpaque(), self, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
         row = built
+        // Another row of this app, or `config language set` in another process, changed the choice.
+        observer = NotificationCenter.default.addObserver(forName: LifecycleLanguage.changed, object: nil, queue: .main) { [weak self] _ in self?.refresh() }
         refresh()
     }
+    deinit { if let observer { NotificationCenter.default.removeObserver(observer) } }
     /// The whole 语言 group (caption and card) for a product's own AppKit settings page.
     static func group() -> NSView {
         AppLifecycleUI.group(LifecycleText.pick("Language", "语言"), rows: [LifecycleLanguageRow().row])
@@ -1330,8 +1397,8 @@ final class LifecycleLanguageRow: NSObject {
     @objc private func reopenNow() { LifecycleLanguage.relaunch() }
 }
 
-/// The 界面语言 row for a SwiftUI settings page (put it first, inside the page's own Form/Section):
-/// the same choice, note and Reopen Now as `LifecycleLanguageRow`.
+/// The 界面语言 row for a SwiftUI settings page in a window of its own (put it first, inside the page's own
+/// Form/Section; not in a page embedded in the shared window): the same choice, note and Reopen Now as `LifecycleLanguageRow`.
 @available(macOS 11.0, *)
 struct LifecycleLanguagePicker: SwiftUI.View {
     @SwiftUI.State private var choice = LifecycleLanguage.current
@@ -1352,6 +1419,10 @@ struct LifecycleLanguagePicker: SwiftUI.View {
                 .font(.caption).foregroundColor(.secondary)
         }
         .onAppear { choice = LifecycleLanguage.current; pending = LifecycleLanguage.needsRelaunch }
+        // Another row of this app, or `config language set` in another process, changed the choice.
+        .onReceive(NotificationCenter.default.publisher(for: LifecycleLanguage.changed).receive(on: DispatchQueue.main)) { _ in
+            choice = LifecycleLanguage.current; pending = LifecycleLanguage.needsRelaunch
+        }
     }
 }
 
@@ -1361,8 +1432,21 @@ struct LifecycleLanguagePicker: SwiftUI.View {
 enum LifecycleLanguage: String, CaseIterable {
     case system, chinese = "zh-Hans", english = "en"
     static let key = "AppleLanguages"
-    /// The defaults domain holding the override; tests point it at an isolated domain.
-    static var domain = Bundle.main.bundleIdentifier ?? ""
+    /// The app whose choice this is. A command in a separate binary names its .app (`AppLifecycleCLI.Product.bundle`).
+    static var bundle = Bundle.main
+    /// The defaults domain holding the override; tests point it at an isolated domain. An isolated run
+    /// (APP_LIFECYCLE_SUPPORT_DIR) keeps the choice in a file of that directory and never reaches the app's preferences.
+    static var domain: String {
+        get {
+            if let pinned { return pinned }
+            if let root = ProcessInfo.processInfo.environment["APP_LIFECYCLE_SUPPORT_DIR"], !root.isEmpty {
+                return URL(fileURLWithPath: root, isDirectory: true).appendingPathComponent("language").path
+            }
+            return bundle.bundleIdentifier ?? ""
+        }
+        set { pinned = newValue }
+    }
+    private static var pinned: String?
     /// Each option is shown in its own language, so it can be found from either interface.
     var title: String {
         switch self {
@@ -1373,25 +1457,110 @@ enum LifecycleLanguage: String, CaseIterable {
     }
     /// Only this app's own domain counts; the global list is the system language, not a choice.
     static var current: LifecycleLanguage {
-        guard !domain.isEmpty, let code = (UserDefaults.standard.persistentDomain(forName: domain)?[key] as? [String])?.first?.lowercased()
-        else { return .system }
+        guard let code = stored?.first?.lowercased() else { return .system }
         return code.hasPrefix("zh") ? .chinese : (code.hasPrefix("en") ? .english : .system)
     }
-    static func set(_ choice: LifecycleLanguage) {
-        guard !domain.isEmpty else { return }
-        var values = UserDefaults.standard.persistentDomain(forName: domain) ?? [:]
-        values[key] = choice == .system ? nil : [choice.rawValue]
-        UserDefaults.standard.setPersistentDomain(values, forName: domain)
+    /// The override as saved, nil when there is none.
+    static var stored: [String]? {
+        guard !domain.isEmpty else { return nil }
+        return CFPreferencesCopyValue(key as CFString, domain as CFString, kCFPreferencesCurrentUser, kCFPreferencesAnyHost) as? [String]
     }
-    /// The interface language the saved choice resolves to at the next launch.
+    /// The one way the choice is saved: the settings rows and `config language set` both come here. Only this key is
+    /// written, so a command never puts an older copy of a running app's other preferences back.
+    /// False when the choice did not reach the disk; nobody is told of a change then. `current` and `stored` cannot answer
+    /// that: after a refused write this process goes on reading the value it could not save.
+    @discardableResult
+    static func set(_ choice: LifecycleLanguage) -> Bool {
+        guard !domain.isEmpty else { return false }
+        CFPreferencesSetValue(key as CFString, choice == .system ? nil : [choice.rawValue] as CFArray, domain as CFString,
+                              kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
+        guard synchronize(), onDisk(choice) else { return false }
+        NotificationCenter.default.post(name: changed, object: nil)
+        return true
+    }
+    /// False when the preferences system could not write the domain (a directory it cannot write to, a plain file in its place).
+    @discardableResult
+    private static func synchronize() -> Bool {
+        CFPreferencesSynchronize(domain as CFString, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
+    }
+    /// An isolated run's file, read back from the disk: the preferences system also accepts a write it then cannot put there
+    /// (a locked file). An app's own domain has no path to read (its container or not): there `synchronize` is the answer.
+    private static func onDisk(_ choice: LifecycleLanguage) -> Bool {
+        guard domain.hasPrefix("/") else { return true }
+        return NSDictionary(contentsOfFile: domain + ".plist")?[key] as? [String] == (choice == .system ? nil : [choice.rawValue])
+    }
+    /// The interface language the saved choice resolves to at the next launch: by the app's own localizations when it
+    /// declares any, as `LifecycleText.language` does in the running app (an app with Chinese only opens in Chinese).
     static var resolved: LifecycleText.Language {
-        switch current {
-        case .system: return LifecycleText.resolve(UserDefaults.standard.persistentDomain(forName: UserDefaults.globalDomain)?[key] as? [String] ?? Locale.preferredLanguages)
-        case .chinese: return .chinese
-        case .english: return .english
-        }
+        let wanted = current == .system
+            ? UserDefaults.standard.persistentDomain(forName: UserDefaults.globalDomain)?[key] as? [String] ?? Locale.preferredLanguages
+            : [current.rawValue]
+        let declared = bundle.localizations.filter { $0 != "Base" }
+        return LifecycleText.resolve(declared.isEmpty ? wanted : Bundle.preferredLocalizations(from: declared, forPreferences: wanted))
     }
     static var needsRelaunch: Bool { resolved != LifecycleText.language }
+
+    // MARK: `config language` in another process ↔ the running app
+
+    /// Posted in this process when the choice changed, whoever changed it: the rows refresh on it.
+    static let changed = Notification.Name("AppLifecycleLanguageChanged")
+    /// Which channel a command and a running app share: the bundle identifier. Isolated runs (self-tests) never reach a
+    /// running app; a test that starts its own app stand-in names a private one in APP_LIFECYCLE_FOLLOW_CHANNEL.
+    /// `AppLifecycleCLI` uses the same rule for settings changes.
+    static func channel(_ bundle: Bundle) -> String? {
+        let environment = ProcessInfo.processInfo.environment
+        if let channel = environment["APP_LIFECYCLE_FOLLOW_CHANNEL"], !channel.isEmpty { return channel }
+        return environment["APP_LIFECYCLE_SUPPORT_DIR"] == nil ? bundle.bundleIdentifier : nil
+    }
+    private enum Message: String { case changed, asked, shown }
+    private static func name(_ message: Message, _ suffix: String) -> Notification.Name { Notification.Name("cyou.tianli.lifecycle.language-\(message.rawValue)." + suffix) }
+    private static func send(_ message: Message, _ suffix: String, _ object: String?) {
+        DistributedNotificationCenter.default().postNotificationName(name(message, suffix), object: object, userInfo: nil, deliverImmediately: true)
+    }
+    private static var followers: [NSObjectProtocol] = []
+
+    /// App side, called by `AppLifecycleUI.install`: the rows follow `config language set`, and a command that asks is
+    /// told which language this process shows. It writes nothing: the command is the only writer of that change.
+    static func follow() {
+        guard followers.isEmpty, let suffix = channel(bundle) else { return }
+        let center = DistributedNotificationCenter.default()
+        followers = [
+            center.addObserver(forName: name(.changed, suffix), object: nil, queue: .main) { note in
+                adopt((note.object as? String).flatMap { LifecycleLanguage(rawValue: $0) }, attempt: 0)
+            },
+            center.addObserver(forName: name(.asked, suffix), object: nil, queue: .main) { _ in
+                send(.shown, suffix, "\(ProcessInfo.processInfo.processIdentifier) \(LifecycleText.language.rawValue)")
+            }]
+    }
+    /// A preference written by another process reaches this one a moment after the notification.
+    private static func adopt(_ announced: LifecycleLanguage?, attempt: Int) {
+        synchronize()
+        if let announced, current != announced, attempt < 30 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { adopt(announced, attempt: attempt + 1) }
+            return
+        }
+        NotificationCenter.default.post(name: changed, object: nil)
+    }
+    /// Command side: tells a running app that the choice was just saved.
+    static func announce(_ choice: LifecycleLanguage) {
+        if let suffix = channel(bundle) { send(.changed, suffix, choice.rawValue) }
+    }
+    /// Command side: the language the running app shows. nil when none of `pids` answers in time (a build that does not
+    /// know the question, or an isolated run). Turns the main run loop while it waits; nothing is written on either side.
+    static func shown(by pids: [Int32], within seconds: TimeInterval = 1) -> LifecycleText.Language? {
+        guard !pids.isEmpty, let suffix = channel(bundle) else { return nil }
+        var answer: LifecycleText.Language?
+        let observer = DistributedNotificationCenter.default().addObserver(forName: name(.shown, suffix), object: nil, queue: .main) { note in
+            let words = (note.object as? String ?? "").split(separator: " ").map(String.init)
+            guard words.count == 2, let pid = Int32(words[0]), pids.contains(pid) else { return }
+            answer = LifecycleText.Language(rawValue: words[1]) ?? answer
+        }
+        defer { DistributedNotificationCenter.default().removeObserver(observer) }
+        send(.asked, suffix, nil)
+        let deadline = Date().addingTimeInterval(seconds)
+        while answer == nil && Date() < deadline { RunLoop.current.run(until: Date().addingTimeInterval(0.02)) }
+        return answer
+    }
     /// Opens a fresh instance of this app, then quits this one.
     static func relaunch() {
         let config = NSWorkspace.OpenConfiguration()

@@ -1,6 +1,86 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
+    "Share…" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Share…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "共享…"
+          }
+        }
+      }
+    },
+    " · ⌘Z to put back" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : " · ⌘Z to put back"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : " · ⌘Z 放回"
+          }
+        }
+      }
+    },
+    "A different item now occupies this path." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "A different item now occupies this path."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "该位置已换成其他项目，无法撤销重命名。"
+          }
+        }
+      }
+    },
+    "Moved to Trash: %@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Moved to Trash: %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已移到废纸篓 %@ 项"
+          }
+        }
+      }
+    },
+    "Put back: %@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Put back: %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已放回 %@ 项"
+          }
+        }
+      }
+    },
     " · Expanded folder query: %@" : {
       "localizations" : {
         "en" : {
@@ -753,18 +833,18 @@
         }
       }
     },
-    "You can put items back from the Trash in Finder." : {
+    "Press ⌘Z in the results list to put the items back." : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "You can put items back from the Trash in Finder."
+            "value" : "Press ⌘Z in the results list to put the items back."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "你可以在 Finder 的废纸篓中将项目放回原处。"
+            "value" : "在结果列表按 ⌘Z 可将项目放回原处。"
           }
         }
       }

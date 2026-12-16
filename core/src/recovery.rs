@@ -86,11 +86,20 @@ pub fn writer_lock(config: &Config) -> Result<Option<File>> {
     Ok(Some(lock))
 }
 
+/// A full walk this old is repeated in the background even when nothing reported a
+/// loss: the one guard against changes that never reached the index by any route.
+pub const AUDIT_INTERVAL_SECS: u64 = 24 * 60 * 60;
+
 #[derive(Default)]
 pub struct RecoverySchedule {
     first_pending: Option<Instant>,
     last_attempt: Option<Instant>,
     attempts: u32,
+    /// The pending repair does not wait for a quiet Mac (see `hurry`).
+    urgent: bool,
+    /// Unix second of the last completed full walk of this index; `Some(0)` when it
+    /// was never recorded, `None` when audits are off (the engine sets it at start).
+    last_walk: Option<u64>,
 }
 
 impl RecoverySchedule {
@@ -109,14 +118,34 @@ impl RecoverySchedule {
             return false;
         }
         let waited = now.duration_since(*self.first_pending.get_or_insert(now));
-        (host_busy.is_none_or(|busy| busy < HOST_BUSY) || waited >= MAX_DEFER)
+        (self.urgent || host_busy.is_none_or(|busy| busy < HOST_BUSY) || waited >= MAX_DEFER)
             && self.last_attempt.is_none_or(|t| now.duration_since(t) >= Self::delay(self.attempts))
     }
 
     pub fn attempted(&mut self, now: Instant) {
         self.last_attempt = Some(now);
         self.first_pending = None;
+        self.urgent = false;
         self.attempts = self.attempts.saturating_add(1);
+    }
+
+    /// The next repair starts on the next tick however busy the Mac is. For the gap
+    /// found at launch after a power cut: the files made just before it are the ones
+    /// searched for first, and logging in keeps the Mac busy for the whole deferral.
+    pub fn hurry(&mut self) { self.urgent = true; }
+
+    pub fn walked(&mut self, unix: u64) {
+        if self.last_walk.is_some() { self.last_walk = Some(unix); }
+    }
+
+    pub fn audit_from(&mut self, last_walk: u64) { self.last_walk = Some(last_walk); }
+
+    /// Whether to walk the disk again with no loss reported. Waits for a quiet Mac
+    /// without a deadline, and never runs back to back with a repair attempt.
+    pub fn audit_due(&self, now: Instant, unix: u64, host_busy: Option<f64>) -> bool {
+        self.last_walk.is_some_and(|at| unix.saturating_sub(at) >= AUDIT_INTERVAL_SECS)
+            && host_busy.is_some_and(|busy| busy < HOST_BUSY)
+            && self.last_attempt.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(3600))
     }
 
     fn delay(attempts: u32) -> Duration {
@@ -147,6 +176,34 @@ impl BackgroundPriority {
 impl Drop for BackgroundPriority {
     fn drop(&mut self) {
         if self.changed { unsafe { pthread_set_qos_class_self_np(self.prior, self.relative); } }
+    }
+}
+
+/// Held by a caller that is waiting for the index thread to answer.
+///
+/// Event batches are applied at background QoS (`incremental`), and a request
+/// queues behind the batch in progress. With every core busy that batch barely
+/// runs: on 2026-12-09, with 16 busy processes and 60,000 files being created, a
+/// search the index answers in 4 ms came back after 10.8 s. The override lifts the
+/// index thread out of the background band for as long as someone waits and leaves
+/// it at background otherwise.
+pub struct Waiting(*mut std::ffi::c_void);
+unsafe extern "C" {
+    fn pthread_override_qos_class_start_np(thread: usize, class: u32, relative: i32) -> *mut std::ffi::c_void;
+    fn pthread_override_qos_class_end_np(token: *mut std::ffi::c_void) -> i32;
+}
+/// QOS_CLASS_USER_INITIATED (pthread/qos.h).
+const QOS_CLASS_USER_INITIATED: u32 = 0x19;
+impl Waiting {
+    /// `thread` is the live index thread's `pthread_t`.
+    pub fn on(thread: usize) -> Self {
+        Self(unsafe { pthread_override_qos_class_start_np(thread, QOS_CLASS_USER_INITIATED, 0) })
+    }
+    pub fn nobody() -> Self { Self(std::ptr::null_mut()) }
+}
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        if !self.0.is_null() { unsafe { pthread_override_qos_class_end_np(self.0); } }
     }
 }
 
@@ -182,6 +239,125 @@ mod tests {
         assert!(schedule.due(t + Duration::from_secs(120), true, Some(0.3)));
         assert!(!schedule.due(t + Duration::from_secs(29 * 60), true, Some(0.99)));
         assert!(schedule.due(t + Duration::from_secs(30 * 60), true, Some(0.99)));
+    }
+
+    #[test]
+    fn a_gap_found_at_launch_does_not_wait_for_a_quiet_mac() {
+        let t = Instant::now();
+        let mut schedule = RecoverySchedule::default();
+        assert!(!schedule.due(t, true, Some(0.99)));
+        schedule.hurry();
+        assert!(schedule.due(t, true, Some(0.99)));
+        // One attempt only: a retry backs off and waits for a quiet Mac like any other.
+        schedule.attempted(t);
+        assert!(!schedule.due(t + Duration::from_secs(300), true, Some(0.99)));
+        assert!(schedule.due(t + Duration::from_secs(300), true, Some(0.1)));
+    }
+
+    #[test]
+    fn audit_walks_once_a_day_on_a_quiet_mac() {
+        let t = Instant::now();
+        let day = AUDIT_INTERVAL_SECS;
+        // Off until the engine says when the index was last walked (unit tests, noop).
+        let mut schedule = RecoverySchedule::default();
+        assert!(!schedule.audit_due(t, 10 * day, Some(0.0)));
+        schedule.walked(5);
+        assert!(!schedule.audit_due(t, 10 * day, Some(0.0)));
+        // Never recorded (an index from before audits): due at once, on a quiet Mac.
+        schedule.audit_from(0);
+        assert!(schedule.audit_due(t, 10 * day, Some(0.1)));
+        assert!(!schedule.audit_due(t, 10 * day, Some(0.6)));
+        assert!(!schedule.audit_due(t, 10 * day, None));
+        schedule.walked(10 * day);
+        assert!(!schedule.audit_due(t, 11 * day - 1, Some(0.1)));
+        assert!(schedule.audit_due(t, 11 * day, Some(0.1)));
+        // A repair attempt in the last hour (failed or just finished) holds it back.
+        schedule.attempted(t);
+        assert!(!schedule.audit_due(t + Duration::from_secs(3599), 11 * day, Some(0.1)));
+        assert!(schedule.audit_due(t + Duration::from_secs(3600), 11 * day, Some(0.1)));
+    }
+
+    #[test]
+    fn a_waiting_caller_lifts_a_background_thread_and_lets_it_drop_back() {
+        use std::os::unix::thread::JoinHandleExt;
+        use std::sync::mpsc::channel;
+        // The priority the scheduler runs the calling thread at, overrides included
+        // (mach/thread_info.h: THREAD_EXTENDED_INFO, pth_curpri). The pthread QoS
+        // getters report only what the thread asked for itself.
+        #[repr(C)]
+        struct Extended { user: u64, system: u64, cpu: i32, policy: i32, run: i32, flags: i32, sleep: i32,
+            curpri: i32, priority: i32, maxpriority: i32, name: [u8; 64] }
+        unsafe extern "C" {
+            fn mach_thread_self() -> u32;
+            fn thread_info(thread: u32, flavor: u32, info: *mut Extended, count: *mut u32) -> i32;
+        }
+        fn priority() -> i32 {
+            let mut info: Extended = unsafe { std::mem::zeroed() };
+            let mut count = (std::mem::size_of::<Extended>() / 4) as u32;
+            assert_eq!(unsafe { thread_info(mach_thread_self(), 5, &mut info, &mut count) }, 0);
+            info.curpri
+        }
+        // A whole process can sit in the background band, and then every thread reads 4 whatever it asked for
+        // and nothing below can tell working code from broken. Chapter's test pool is such a process: a launchd
+        // job with ProcessType=Background (measured 4/4/4/4 with the override on and with it off;
+        // setpriority(PRIO_DARWIN_PROCESS, 0, 0) changes nothing there), and so is anything under
+        // `taskpolicy -b`. So the measurement moves to a child that is out of the band: `taskpolicy -a` starts it
+        // with an application's policies, which sheds the launchd clamp, and the child clears PRIO_DARWIN_BG on
+        // itself, which sheds taskpolicy -b. The child is this same test, so it fails for the same reasons.
+        const BACKGROUND_BAND: i32 = 4;
+        const OUTSIDE: &str = "SIFT_TEST_OUTSIDE_BACKGROUND_BAND";
+        const TEST: &str = "recovery::tests::a_waiting_caller_lifts_a_background_thread_and_lets_it_drop_back";
+        const COMPARED: &str = "compared outside the background band";
+        const NOT_COMPARED: &str = "NOT COMPARED";
+        if std::env::var_os(OUTSIDE).is_some() {
+            unsafe extern "C" { fn setpriority(which: i32, who: u32, priority: i32) -> i32; }
+            // PRIO_DARWIN_PROCESS (sys/resource.h). This process exists only for this test: nothing to restore.
+            unsafe { setpriority(4, 0, 0); }
+        }
+        let own = priority();
+        if own <= BACKGROUND_BAND {
+            if std::env::var_os(OUTSIDE).is_some() {
+                eprintln!("{NOT_COMPARED}: still in the background priority band ({own}) as an application");
+                return;
+            }
+            let child = std::process::Command::new("/usr/sbin/taskpolicy").arg("-a")
+                .arg(std::env::current_exe().unwrap()).args(["--exact", TEST, "--nocapture"]).env(OUTSIDE, "1").output();
+            let Ok(child) = child else {
+                eprintln!("{NOT_COMPARED}: in the background priority band ({own}) and taskpolicy did not start");
+                return;
+            };
+            let said = format!("{}{}", String::from_utf8_lossy(&child.stdout), String::from_utf8_lossy(&child.stderr));
+            if child.status.success() && said.contains(NOT_COMPARED) {
+                eprintln!("{NOT_COMPARED}: no way out of the background priority band ({own}); run this from a terminal");
+                return;
+            }
+            // `COMPARED` is printed after the last assertion: a child that ran no test at all does not pass.
+            assert!(child.status.success() && said.contains(COMPARED), "outside the background band:\n{said}");
+            eprintln!("in the background priority band ({own}); {}", said.lines().find(|line| line.contains(COMPARED)).unwrap());
+            return;
+        }
+        let (ask, asked) = channel::<()>();
+        let (tell, told) = channel::<i32>();
+        let worker = std::thread::spawn(move || {
+            let _background = BackgroundPriority::enter();
+            while asked.recv().is_ok() { tell.send(priority()).unwrap(); }
+        });
+        let thread = worker.as_pthread_t() as usize;
+        let level = || { ask.send(()).unwrap(); told.recv().unwrap() };
+        let background = level();
+        assert!(background < own, "background {background}, default {own}");
+        let waiting = Waiting::on(thread);
+        let lifted = level();
+        // Out of the background band, at least level with an ordinary thread (measured
+        // 4 -> 31; a process without a window tops out at 31 itself, user-initiated or not;
+        // the child started as an application reaches 37 against its own 31).
+        assert!(lifted >= own, "lifted {lifted}, default {own}, background {background}");
+        drop(waiting);
+        assert_eq!(level(), background);
+        drop(Waiting::nobody());
+        drop(ask);
+        worker.join().unwrap();
+        eprintln!("{COMPARED}: default {own}, background {background}, lifted {lifted}");
     }
 
     #[test]

@@ -1,7 +1,16 @@
 import AppKit
 
+/// AppKit can resolve and validate the real menu for an offscreen window without
+/// activating the app or making that window visible. Used only by read-only runs.
+final class OffscreenApplication: NSApplication {
+    weak var inputWindow: NSWindow?
+    weak var documentWindow: NSWindow?
+    override var keyWindow: NSWindow? { inputWindow ?? super.keyWindow }
+    override var mainWindow: NSWindow? { documentWindow ?? super.mainWindow }
+}
+
 /// `--ui-self-test [--out <dir>]`: in-process, offscreen check of the real search and settings
-/// windows. Action code paths are called directly — no synthesized events, no menus, no activation,
+/// and space windows. Actions, local key events and menu validation run inside this app, without activation;
 /// no window is ever ordered onto the screen. Runs read-only (`Prefs.readOnly`, `SIFT_READONLY`):
 /// no preference writes, no index writes, no IPC socket. Prints one final JSON line
 /// `{"ok":…,"checks":{…},"screenshots":[…]}` and exits 0 (all passed) or 1; hard timeout 60 s.
@@ -224,6 +233,79 @@ final class UISelfTest {
         return await settled()
     }
 
+    /// Keep a selected result behind Space. Even AppKit's main-window fallback must
+    /// leave search-only actions disabled. Inspect real NSMenuItems without executing them.
+    private func checkWindowMenus() async {
+        guard let app = NSApp as? OffscreenApplication, let menu = app.mainMenu else {
+            check("window_menus_available", false)
+            return
+        }
+        let space = SpaceWindowController()
+        let ready = await space.prepareGestureFixtureForTesting()
+        check("space_fixture_ready", ready)
+        defer {
+            app.inputWindow = nil
+            app.documentWindow = nil
+            space.window?.close()
+        }
+        let menus = menu.items.compactMap(\.submenu)
+        let items = menus.flatMap(\.items)
+        let sharedActions = ["openSelection:", "revealSelection:", "copy:", "copyPaths:", "copyNames:", "toggleQuickLook:",
+                             "moveToTrash:", "showFileInfo:", "shareSelection:"]
+        var searchActions = ["renameSelection:", "openWithSelection:",
+                             "focusSearch:", "showHistory:", "showSavedSearches:", "saveCurrentSearch:",
+                             "exportResults:", "toggleCase:", "sortMenu:", "rescan:"]
+        #if APP_STORE
+        searchActions.append("chooseIndexFolder:")
+        #endif
+        SiftShortcuts.shared.applyMenus()
+        if let rename = ShortcutAction.all.first(where: { $0.id == "rename" }),
+           let item = items.first(where: { $0.action == #selector(SearchWindowController.renameSelection(_:)) }) {
+            let binding = SiftShortcuts.shared.combo(rename)
+            let assigned = SiftShortcuts.shared.scope(rename.id) == "app" ? binding : nil
+            check("menu_rename_shortcut", rename.binding(in: [:]) == GlobalHotkey.Combo(keyCode: 15, modifiers: [.option, .command])
+                  && item.keyEquivalent == (assigned?.menuKey ?? "")
+                  && (assigned == nil || item.keyEquivalentModifierMask == assigned?.modifiers))
+        } else { check("menu_rename_shortcut", false) }
+        // ⌘I is Get Info, as in the Finder; Match Case keeps its Search menu item and the Aa button, with no key.
+        if let info = ShortcutAction.all.first(where: { $0.id == "info" }), let caseAction = ShortcutAction.all.first(where: { $0.id == "case" }),
+           let infoItem = items.first(where: { $0.action == #selector(SearchWindowController.showFileInfo(_:)) }),
+           let caseItem = items.first(where: { $0.action == #selector(SearchWindowController.toggleCase(_:)) }) {
+            let commandI = GlobalHotkey.Combo(keyCode: 34, modifiers: .command)
+            let assigned = SiftShortcuts.shared.scope(info.id) == "app" ? SiftShortcuts.shared.combo(info) : nil
+            check("menu_command_i_is_get_info", info.binding(in: [:]) == commandI && caseAction.binding(in: [:]) == nil
+                  && infoItem.keyEquivalent == (assigned?.menuKey ?? "") && (assigned == nil || infoItem.keyEquivalentModifierMask == assigned?.modifiers)
+                  && (SiftShortcuts.shared.combo(caseAction) != nil || caseItem.keyEquivalent.isEmpty),
+                  ["info": infoItem.keyEquivalent, "case": caseItem.keyEquivalent])
+            let legacy = ["case": ["scope": "app", "stored": commandI.stored]]
+            check("get_info_respects_existing_custom_shortcut", info.binding(in: legacy) == nil)
+        } else { check("menu_command_i_is_get_info", false) }
+        app.documentWindow = search.window
+        for testingSpace in [false, true] {
+            let controller: NSWindowController = testingSpace ? space : search
+            let host = testingSpace ? "space" : "search"
+            app.inputWindow = controller.window
+            check("menu_\(host)_key_offscreen", app.keyWindow === controller.window && controller.window?.isVisible == false)
+            for submenu in menus { submenu.update() }
+            for name in sharedActions + searchActions {
+                let selector = NSSelectorFromString(name)
+                let matching = items.filter { $0.action == selector }
+                let enabled = !testingSpace || sharedActions.contains(name)
+                let valid = !matching.isEmpty && matching.allSatisfy { item in
+                    guard item.target == nil, item.isEnabled == enabled else { return false }
+                    return !enabled || (app.target(forAction: selector, to: nil, from: item) as AnyObject?) === controller
+                }
+                check("menu_\(host)_\(name.dropLast())", valid, matching.map { item in
+                    let target = app.target(forAction: selector, to: item.target, from: item)
+                    return "\(item.title): \(item.isEnabled), \(target.map { String(describing: type(of: $0)) } ?? "nil")"
+                })
+            }
+        }
+        for (name, passed) in space.gestureChecksForTesting().sorted(by: { $0.key < $1.key }) { check(name, passed) }
+        // The search list's right-click: the shared FileRow menu plus Sift's own items, each acting on the row.
+        for (name, passed) in search.contextMenuChecksForTesting().sorted(by: { $0.key < $1.key }) { check(name, passed) }
+    }
+
     private var fieldEditor: NSTextView? {
         search.window?.fieldEditor(true, for: search.searchFieldForTesting) as? NSTextView
     }
@@ -336,9 +418,14 @@ final class UISelfTest {
             localizationShared += strings(in: view, path: "shared-settings", excluding: Set(groups.map(ObjectIdentifier.init)))
             localizationShared.append(["path": "shared-settings", "property": "window.title", "text": window.title])
         }
+        #if APP_STORE
+        let languageNames = StoreLanguage.allCases.map(\.title)
+        #else
+        let languageNames = LifecycleLanguage.allCases.map(\.title)
+        #endif
         let remaining = localizationSurfaces.sorted(by: { $0.key < $1.key }).flatMap { name, rows in
-            // The language options name each language in itself (shared LifecycleLanguage): 简体中文 stays Chinese.
-            rows.filter { Self.containsChinese($0["text"] ?? "") && !LifecycleLanguage.allCases.map(\.title).contains($0["text"] ?? "") }.map { row -> [String: String] in
+            // The language options name each language in itself (shared LifecycleLanguage / StoreLanguage): 简体中文 stays Chinese.
+            rows.filter { Self.containsChinese($0["text"] ?? "") && !languageNames.contains($0["text"] ?? "") }.map { row -> [String: String] in
                 var result = row; result["surface"] = name; return result
             }
         }
@@ -373,6 +460,25 @@ final class UISelfTest {
         search.prepareOffscreen(size: NSSize(width: 1000, height: 600))
         #endif
         check("search_window_built_offscreen", search.window?.contentView != nil && search.window?.isVisible == false)
+        // Space Quick Look is the shared QuickPreview module (Sources/Shared): its data source, titles, key hand-off
+        // to the list, scratch files and escaping, checked without ordering the panel on screen.
+        mark("quick_preview")
+        for (name, passed) in QuickPreview.selfTest().sorted(by: { $0.key < $1.key }) { check(name, passed) }
+        // The Finder-style file row of the Space window (shared FileRow): its own check moves a temp file to the Trash
+        // and puts it back, copies to a private pasteboard, and walks its menu and keys.
+        for (name, passed) in FileRow.selfTest().sorted(by: { $0.key < $1.key }) { check(name, passed) }
+        // The “已… N 项 · 撤销” line both windows use (shared UndoNotice): its own undo manager, nothing on screen.
+        for (name, passed) in UndoNotice.selfTest().sorted(by: { $0.key < $1.key }) { check(name, passed) }
+        // MacKit's catalog gets this bundle's keys.json (Contents/Resources): the default table, i.e. what the running
+        // App publishes with nothing stored (ShortcutCatalog.rows(defaults:); this run may read the owner's bindings).
+        let declared = (Bundle.main.url(forResource: "keys", withExtension: "json").flatMap { try? Data(contentsOf: $0) })
+            .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [[String: String]] } ?? []
+        let pairs = { (rows: [[String: String]]) in Set(rows.map { "\($0["mode"] ?? "")|\($0["key"] ?? "")|\($0["description"] ?? "")" }) }
+        check("bundle_keys_json_is_the_default_catalog", !declared.isEmpty && pairs(declared) == pairs(ShortcutCatalog.rows(defaults: true))
+              && declared.allSatisfy { $0["component"] == "sift" },
+              ["only_bundle": Array(pairs(declared).subtracting(pairs(ShortcutCatalog.rows(defaults: true)))).sorted(),
+               "only_app": Array(pairs(ShortcutCatalog.rows(defaults: true)).subtracting(pairs(declared))).sorted()])
+        check("quick_preview_panel_not_shown", !QuickPreview.shared.isVisible)
         // Normalize the user's saved toggles (read-only here; nothing is written back).
         if !search.caseInsensitiveForTesting { search.toggleCase(nil) }
         if search.folderVisibleForTesting { search.toggleFolderScope(nil) }
@@ -510,6 +616,7 @@ final class UISelfTest {
         let up = search.selectedRowForTesting
         check("selection_moves", entered.0 == 0 && entered.1 == "table" && down == 1 && clamped == 2 && up == 1,
               ["enter": [entered.0, entered.1], "down": down, "clamped": clamped, "up": up])
+        await checkWindowMenus()
 
         mark("history")
         let stored = UserDefaults.standard.stringArray(forKey: "recentSearches")
@@ -638,7 +745,53 @@ final class UISelfTest {
         settings.close()
         check("settings_close_not_visible", settings.window?.isVisible == false)
 
+        checkRenameUndo()
         finish()
+    }
+
+    private func checkRenameUndo() {
+        let fm = FileManager.default
+        let directory = fm.temporaryDirectory.appendingPathComponent("sift-rename-\(UUID())")
+        let original = directory.appendingPathComponent("original")
+        let renamed = directory.appendingPathComponent("renamed")
+        let bytes = Data("original contents".utf8)
+        let replacement = Data("later contents".utf8)
+        guard let app = NSApp as? OffscreenApplication, let manager = search.window?.undoManager else {
+            check("rename_window_undo_manager", false)
+            return
+        }
+        app.inputWindow = search.window
+        defer { app.inputWindow = nil }
+        search.focusSearch(nil)
+        _ = fieldCommand(#selector(NSResponder.moveDown(_:)))
+        do {
+            try fm.createDirectory(at: directory, withIntermediateDirectories: false)
+            defer { try? fm.removeItem(at: directory) }
+            try bytes.write(to: original)
+            try search.renameFile(original, to: renamed.lastPathComponent)
+            let routed = app.sendAction(Selector(("undo:")), to: nil, from: nil)
+            check("results_list_routes_undo", routed && search.focusForTesting == "table")
+            check("rename_undo_restores_original", (try? Data(contentsOf: original)) == bytes && !fm.fileExists(atPath: renamed.path))
+            manager.redo()
+            check("rename_redo_restores_new_name", (try? Data(contentsOf: renamed)) == bytes && !fm.fileExists(atPath: original.path))
+            try replacement.write(to: original)
+            manager.undo()
+            check("rename_undo_preserves_occupied_original", (try? Data(contentsOf: original)) == replacement
+                  && (try? Data(contentsOf: renamed)) == bytes && search.refreshStatusForTesting().status.contains(renamed.path))
+
+            try search.renameFile(original, to: "second")
+            let second = directory.appendingPathComponent("second")
+            try fm.moveItem(at: second, to: directory.appendingPathComponent("kept"))
+            try bytes.write(to: second)
+            manager.undo()
+            check("rename_undo_leaves_replaced_item", (try? Data(contentsOf: second)) == bytes
+                  && !fm.fileExists(atPath: original.path) && search.refreshStatusForTesting().status.contains(second.path))
+            let rename = ShortcutAction.all.first { $0.id == "rename" }
+            let legacy = ["info": ["scope": "app", "stored": GlobalHotkey.Combo(keyCode: 15, modifiers: [.command, .option]).stored]]
+            check("rename_respects_existing_custom_shortcut", rename != nil && rename?.binding(in: legacy) == nil)
+        } catch {
+            check("rename_undo_fixture", false, error.localizedDescription)
+        }
     }
 
     private func finish() {

@@ -4,6 +4,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var engine: Engine!
     private var searchWindow: SearchWindowController!
     private var settingsWindow: SettingsWindowController?
+    private var spaceWindow: SpaceWindowController?
     private var hotkey: GlobalHotkey!
     private var configuration: AppConfiguration?
     /// How often settings brought in from outside (an import, another Mac through iCloud) were re-read.
@@ -41,7 +42,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         SiftShortcuts.shared.perform = { [weak self] id in self?.performShortcut(id) }
         // No system-wide shortcut until the user records one in Settings.
         if !Prefs.headless, !Prefs.readOnly, let combo = AppSettings.hotkey { hotkey.register(combo) }
-        // `sift trash`, `sift hotkey …`, `sift login-item …`: done here by the window's own functions. A snapshot or
+        MenuBarSetting.apply = { [weak self] in self?.updateMenuBar() }
+        MenuBarSetting.iconShown = { [weak self] in self?.statusItem != nil }
+        // `sift trash`, `sift hotkey …`, `sift login-item …`, `sift menu-bar …`: done here by the window's own functions. A snapshot or
         // self-test run has no CLI socket (SIFT_READONLY), so nothing can reach them there.
         AppActions.install(engine: engine, hotkey: hotkey, search: searchWindow, settings: { [weak self] in self?.settingsWindow })
         if !Prefs.headless, !Prefs.readOnly, let store = Lifecycle.store() { installLifecycle(store) }
@@ -60,6 +63,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             historyObserver = DistributedNotificationCenter.default().addObserver(
                 forName: Notification.Name("cyou.tianli.sift.recent-searches-cleared." + domain), object: nil, queue: .main
             ) { [weak self] _ in self?.searchWindow.clearRecentSearches() }
+            // skhd takes ⌃⇧⌘S system-wide; with Sift in front its script posts this (no domain suffix, no userInfo).
+            // .drop: a post that arrives while Sift is in the background is thrown away, not held for the next activation.
+            DistributedNotificationCenter.default().addObserver(self, selector: #selector(shareFromOutside(_:)),
+                name: Self.shareSelectionNotification, object: nil, suspensionBehavior: .drop)
         }
         #endif
         NSApp.mainMenu = buildMenu()
@@ -216,7 +223,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             return
         }
+        if let folder = value("--space") {
+            // The Space window measuring `folder`, drawn when its walk is done.
+            let space = SpaceWindowController()
+            spaceWindow = space
+            space.prepareOffscreen(size: NSSize(width: 900, height: 580))
+            space.start(folder)
+            var waited = 0.0
+            Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { timer in
+                waited += 0.2
+                guard space.doneForTesting || waited > 300 else { return }
+                timer.invalidate()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                    do { try space.writeSnapshot(to: url) } catch { fputs("\(error)\n", stderr) }
+                    fputs("space: rows=\(space.rowNamesForTesting)\n", stderr)
+                    exit(0)
+                }
+            }
+            return
+        }
         searchWindow.prepareOffscreen(size: NSSize(width: 1000, height: 600))
+        (NSApp as? OffscreenApplication)?.inputWindow = searchWindow.window
         searchWindow.applyScripted(
             select: value("--select").flatMap(Int.init),
             sort: value("--sort").flatMap { ["name": .name, "path": .path, "size": .size, "modified": .modified, "created": .created][$0] },
@@ -256,6 +283,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// Activated by an app launcher (e.g. Hammerspoon right ⌘ + C → launchOrFocus),
     /// ⌘Tab or the Dock while the search window was put away with Esc: bring it back.
+    static let shareSelectionNotification = Notification.Name("cyou.tianli.sift.share-selection")
+
+    /// skhd's ⌃⇧⌘S: the same shareSelection as File › Share…, only while Sift is the active app, the search window is the
+    /// key window and the list has a selection; otherwise nothing happens.
+    @objc private func shareFromOutside(_ notification: Notification) {
+        guard Thread.isMainThread else { DispatchQueue.main.async { [weak self] in self?.shareFromOutside(notification) }; return }
+        guard NSApp.isActive, let window = searchWindow?.window, window.isKeyWindow, searchWindow.hasSelectionToShare else { return }
+        searchWindow.shareSelection(nil)
+    }
+
     func applicationDidBecomeActive(_ notification: Notification) {
         guard !Prefs.readOnly, !Prefs.headless, !Prefs.lifecycleSelfTest, let searchWindow else { return }
         if !NSApp.windows.contains(where: { $0.isVisible && !($0 is NSPanel) }) {
@@ -283,7 +320,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let window = SettingsWindowController(engine: engine, hotkey: hotkey)
         window.onSelectQuery = { [weak self] query in self?.searchWindow.setQuery(query);self?.searchWindow.show() }
         window.onSelectSaved = { [weak self] saved in self?.searchWindow.restoreSavedSearch(saved);self?.searchWindow.show() }
-        window.onPreferencesChange = { [weak self] in self?.updateMenuBar() }
         window.onSaveCurrentSearch = { [weak self] parent in self?.searchWindow.saveCurrentSearch(parent) }
         #if APP_STORE
         window.onIndexFolderChange = { [weak self] in self?.searchWindow.indexFolderChanged($0) }
@@ -293,6 +329,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc func showSearch(_ sender: Any?) { searchWindow.show() }
+    /// Window › Space…: the same walk as `sift space`, one folder at a time.
+    @objc func showSpace(_ sender: Any?) {
+        let window = spaceWindow ?? SpaceWindowController()
+        spaceWindow = window
+        window.show()
+    }
     @objc func showHelp(_ sender: Any?) { settingsWindowUnshown().showHelp() }
     @objc private func toggleIndex(_ sender:Any?) {
         let paused = engine.details()["paused"] as? Bool == true
@@ -301,7 +343,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     private func updateMenuBar() {
         guard !Prefs.readOnly,!Prefs.headless,!Prefs.lifecycleSelfTest else { return }
-        guard UserDefaults.standard.bool(forKey:"menuBar") else {
+        guard MenuBarSetting.on else {
             if let item = statusItem { NSStatusBar.system.removeStatusItem(item) };statusItem = nil;return
         }
         if statusItem == nil { statusItem = NSStatusBar.system.statusItem(withLength:NSStatusItem.squareLength);statusItem?.button?.image = NSImage(systemSymbolName:"magnifyingglass",accessibilityDescription:"Sift") }
@@ -351,14 +393,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func buildMenu() -> NSMenu {
         let main = NSMenu()
-        let sw = searchWindow!
 
         let app = NSMenu(title: "Sift")
         app.addItem(item(String(localized: "About Sift", table: "Settings"), #selector(NSApplication.orderFrontStandardAboutPanel(_:)), ""))
         #if APP_STORE
-        // The Store build has no shared lifecycle layer: its own 设置… (⌘,) stays here.
+        // The Store build has no shared lifecycle layer: 设置… (⌘,) is the shared store entry (store/StoreLanguage.swift).
         app.addItem(.separator())
-        app.addItem(item(String(localized: "Settings…", table: "Settings"), #selector(showSettings(_:)), ",", target: self))
+        app.addItem(StoreSettingsEntry.menuItem(target: self, action: #selector(showSettings(_:))))
         app.addItem(.separator())
         #endif
         // Otherwise the shared standard settings entry (AppLifecycleUI.useSettings) puts 设置… (⌘, → this app's
@@ -370,16 +411,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         app.addItem(item(String(localized: "Quit Sift", table: "Settings"), #selector(NSApplication.terminate(_:)), "q"))
 
         let file = NSMenu(title: String(localized: "File", table: "Settings"))
-        file.addItem(item(String(localized: "Open", table: "Settings"), #selector(SearchWindowController.openSelection(_:)), "o", target: sw))
-        file.addItem(item(String(localized: "Show in Finder", table: "Settings"), #selector(SearchWindowController.revealSelection(_:)), "r", target: sw))
-        file.addItem(item(String(localized: "Open With…", table: "Settings"),#selector(SearchWindowController.openWithSelection(_:)),target:sw))
-        file.addItem(item(String(localized: "Get Info", table: "Settings"),#selector(SearchWindowController.showFileInfo(_:)),target:sw))
-        file.addItem(item(String(localized: "Rename…", table: "Settings"),#selector(SearchWindowController.renameSelection(_:)),target:sw))
+        file.addItem(item(String(localized: "Open", table: "Settings"), #selector(SearchWindowController.openSelection(_:)), "o"))
+        file.addItem(item(String(localized: "Show in Finder", table: "Settings"), #selector(SearchWindowController.revealSelection(_:)), "r"))
+        file.addItem(item(String(localized: "Open With…", table: "Settings"),#selector(SearchWindowController.openWithSelection(_:))))
+        // ⌃⇧⌘S: the system share picker (the key comes from ShortcutAction "share").
+        file.addItem(item(String(localized: "Share…", table: "Settings"), #selector(SearchWindowController.shareSelection(_:)), "s", [.command, .control, .shift]))
+        // ⌘I = Get Info, as in the Finder (the key comes from ShortcutAction "info"; Match Case has no key now).
+        file.addItem(item(String(localized: "Get Info", table: "Settings"),#selector(SearchWindowController.showFileInfo(_:)), "i"))
+        file.addItem(item(String(localized: "Rename…", table: "Settings"),#selector(SearchWindowController.renameSelection(_:))))
         // Space previews (list only); no menu key, so Space in the search field stays a space.
-        file.addItem(item(String(localized: "Quick Look", table: "Settings"), #selector(SearchWindowController.toggleQuickLook(_:)), "", [], target: sw))
+        file.addItem(item(String(localized: "Quick Look", table: "Settings"), #selector(SearchWindowController.toggleQuickLook(_:)), "", []))
         file.addItem(.separator())
         file.addItem(item(String(localized: "Move to Trash", table: "Settings"), #selector(SearchWindowController.moveToTrash(_:)),
-                          String(UnicodeScalar(NSBackspaceCharacter)!), target: sw))
+                          String(UnicodeScalar(NSBackspaceCharacter)!)))
         file.addItem(.separator())
         file.addItem(item(String(localized: "Close Window", table: "Settings"), #selector(NSWindow.performClose(_:)), "w"))
 
@@ -392,36 +436,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         edit.addItem(item(String(localized: "Paste", table: "Settings"), #selector(NSText.paste(_:)), "v"))
         edit.addItem(item(String(localized: "Select All", table: "Settings"), #selector(NSText.selectAll(_:)), "a"))
         edit.addItem(.separator())
-        edit.addItem(item(String(localized: "Copy Path", table: "Settings"), #selector(SearchWindowController.copyPaths(_:)), "C", target: sw))
+        edit.addItem(item(String(localized: "Copy Path", table: "Settings"), #selector(SearchWindowController.copyPaths(_:)), "C"))
         // ⌃⇧⌘N = "copy file names" in Finder (Hammerspoon, right ⌥ + N): same key here.
-        edit.addItem(item(String(localized: "Copy Name", table: "Settings"), #selector(SearchWindowController.copyNames(_:)), "n", [.command, .control, .shift], target: sw))
+        edit.addItem(item(String(localized: "Copy Name", table: "Settings"), #selector(SearchWindowController.copyNames(_:)), "n", [.command, .control, .shift]))
 
         let search = NSMenu(title: String(localized: "Search", table: "Settings"))
-        search.addItem(item(String(localized: "Find", table: "Settings"), #selector(SearchWindowController.focusSearch(_:)), "f", target: sw))
-        search.addItem(item(String(localized: "Focus Search Field", table: "Settings"), #selector(SearchWindowController.focusSearch(_:)), "l", target: sw))
+        search.addItem(item(String(localized: "Find", table: "Settings"), #selector(SearchWindowController.focusSearch(_:)), "f"))
+        search.addItem(item(String(localized: "Focus Search Field", table: "Settings"), #selector(SearchWindowController.focusSearch(_:)), "l"))
         // ⌘Y opens history, as in Safari and Chrome.
-        search.addItem(item(String(localized: "Recent Searches", table: "Settings"), #selector(SearchWindowController.showHistory(_:)), "y", target: sw))
-        search.addItem(item(String(localized: "Saved Searches", table: "Settings"),#selector(SearchWindowController.showSavedSearches(_:)),target:sw))
-        search.addItem(item(String(localized: "Save Current Search…", table: "Settings"),#selector(SearchWindowController.saveCurrentSearch(_:)),target:sw))
-        search.addItem(item(String(localized: "Export Search Results…", table: "Settings"),#selector(SearchWindowController.exportResults(_:)),target:sw))
+        search.addItem(item(String(localized: "Recent Searches", table: "Settings"), #selector(SearchWindowController.showHistory(_:)), "y"))
+        search.addItem(item(String(localized: "Saved Searches", table: "Settings"),#selector(SearchWindowController.showSavedSearches(_:))))
+        search.addItem(item(String(localized: "Save Current Search…", table: "Settings"),#selector(SearchWindowController.saveCurrentSearch(_:))))
+        search.addItem(item(String(localized: "Export Search Results…", table: "Settings"),#selector(SearchWindowController.exportResults(_:))))
         search.addItem(.separator())
-        search.addItem(item(String(localized: "Match Case", table: "Settings"), #selector(SearchWindowController.toggleCase(_:)), "i", target: sw))
+        search.addItem(item(String(localized: "Match Case", table: "Settings"), #selector(SearchWindowController.toggleCase(_:)), ""))
         search.addItem(.separator())
         let sorts: [(String, SortKey)] = [(String(localized: "Sort by Name", table: "Settings"), .name), (String(localized: "Sort by Folder", table: "Settings"), .path),
                                           (String(localized: "Sort by Size", table: "Settings"), .size), (String(localized: "Sort by Date Modified", table: "Settings"), .modified),
                                           (String(localized: "Sort by Date Created", table: "Settings"), .created)]
         for (i, (title, key)) in sorts.enumerated() {
             search.addItem(item(title, #selector(SearchWindowController.sortMenu(_:)), String(i + 1),
-                                target: sw, tag: Int(key.rawValue)))
+                                tag: Int(key.rawValue)))
         }
         search.addItem(.separator())
-        search.addItem(item(String(localized: "Rebuild Index", table: "Settings"), #selector(SearchWindowController.rescan(_:)), "R", target: sw))
+        search.addItem(item(String(localized: "Rebuild Index", table: "Settings"), #selector(SearchWindowController.rescan(_:)), "R"))
         #if APP_STORE
-        search.addItem(item(String(localized: "Choose Folder to Index…", table: "Settings"), #selector(SearchWindowController.chooseIndexFolder(_:)), "", target: sw))
+        search.addItem(item(String(localized: "Choose Folder to Index…", table: "Settings"), #selector(SearchWindowController.chooseIndexFolder(_:)), ""))
         #endif
 
         let window = NSMenu(title: String(localized: "Window", table: "Settings"))
         window.addItem(item(String(localized: "Search Window", table: "Settings"), #selector(showSearch(_:)), "0", target: self))
+        window.addItem(item(String(localized: "空间…"), #selector(showSpace(_:)), target: self))
         window.addItem(item(String(localized: "Minimize", table: "Settings"), #selector(NSWindow.performMiniaturize(_:)), "m"))
         window.addItem(item(String(localized: "Zoom", table: "Settings"),#selector(NSWindow.performZoom(_:))))
         NSApp.windowsMenu = window

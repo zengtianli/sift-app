@@ -20,7 +20,11 @@ struct AppConfigurationFile {
 /// Opt-in settings sync; permissions, credentials and business data need explicit product exclusion.
 /// File indices and allowlisted keys are the portable identity, not local file paths.
 /// Sandboxed Mac targets opt into the provisioned KVS transport with APP_LIFECYCLE_KVS.
-final class AppConfiguration: NSObject {
+/// Threading (unchanged since this was written for Swift 5): a sync pass runs on the serial `worker` queue, file and
+/// defaults writes are under `localLock`, and `status`, `onChange` and completions are delivered on the main queue.
+/// Swift 6 cannot see that discipline, so the class states it (`@unchecked Sendable`) instead of each hop:
+/// without it a Swift 6 build of this file fails with "sending 'self' risks causing data races" (2026-11-28).
+final class AppConfiguration: NSObject, @unchecked Sendable {
     var onChange: (() -> Void)?
     var hasSettings: Bool { !defaultsKeys.isEmpty || files.contains { !$0.keys.isEmpty } }
     var enabled: Bool { defaults.bool(forKey: enabledKey) }
@@ -31,15 +35,27 @@ final class AppConfiguration: NSObject {
     private let files: [AppConfigurationFile]
     private let defaults: UserDefaults
     /// appUpdateOptions lives where AppUpdatePreferences keeps it: in an isolated run (APP_LIFECYCLE_SUPPORT_DIR) that is the
-    /// run's derived domain, so `update options` and `config export/import` read and write the same place (mackit 2026-11-08).
+    /// run's own file, so `update options` and `config export/import` read and write the same place (mackit 2026-11-08), and
+    /// through AppUpdatePreferences.value/set, which see every write at once (a suite object named by that path does not).
     /// Store editions compile this file without AppLifecycle.swift (no updater, so no appUpdateOptions): plain defaults.
-    private func store(_ key: String) -> UserDefaults {
+    private func isolatedUpdateKey(_ key: String) -> Bool {
         #if APP_STORE
-        return defaults
+        return false
         #else
-        guard key == "appUpdateOptions", AppUpdatePreferences.isolatedDomain() != nil else { return defaults }
-        return AppUpdatePreferences.defaults(Bundle.main.bundleIdentifier ?? "")
+        return key == "appUpdateOptions" && AppUpdatePreferences.isolatedDomain() != nil
         #endif
+    }
+    private func read(_ key: String) -> Any? {
+        #if !APP_STORE
+        if isolatedUpdateKey(key) { return AppUpdatePreferences.value(key, Bundle.main.bundleIdentifier ?? "") }
+        #endif
+        return defaults.object(forKey: key)
+    }
+    private func write(_ value: Any?, _ key: String) {
+        #if !APP_STORE
+        if isolatedUpdateKey(key) { AppUpdatePreferences.set(value, key, Bundle.main.bundleIdentifier ?? ""); return }
+        #endif
+        if let value { defaults.set(value, forKey: key) } else { defaults.removeObject(forKey: key) }
     }
     private let worker = DispatchQueue(label: "cyou.tianli.configuration", qos: .utility)
     private var observers: [NSObjectProtocol] = []
@@ -141,6 +157,7 @@ final class AppConfiguration: NSObject {
     }
 
     func reconcile(completion: ((Error?) -> Void)? = nil) {
+        let completion = ConfigurationCompletion(call: completion)
         worker.async { [weak self] in
             guard let self else { return }
             do {
@@ -240,7 +257,7 @@ final class AppConfiguration: NSObject {
         _ = defaults.synchronize()
         var values: [String: Any] = [:]
         for key in defaultsKeys {
-            if let value = store(key).object(forKey: key) { values["defaults." + key] = try Self.pack(value) }
+            if let value = read(key) { values["defaults." + key] = try Self.pack(value) }
         }
         for (index, file) in files.enumerated() {
             guard FileManager.default.fileExists(atPath: file.url.path) else { continue }
@@ -316,8 +333,8 @@ final class AppConfiguration: NSObject {
             }
             throw error
         }
-        for key in defaultsKeys { if let value = prefs[key] { store(key).set(value, forKey: key) } else { store(key).removeObject(forKey: key) } }
-        _ = defaults.synchronize(); _ = store("appUpdateOptions").synchronize()
+        for key in defaultsKeys { write(prefs[key], key) }
+        _ = defaults.synchronize()
         DispatchQueue.main.async { [weak self] in self?.onChange?() }
     }
 
@@ -464,7 +481,7 @@ final class AppConfiguration: NSObject {
             NotificationCenter.default.post(name: Notification.Name("AppConfigurationStatusChanged"), object: self)
         }
     }
-    private func finish(_ completion: ((Error?) -> Void)?, _ error: Error?) { DispatchQueue.main.async { completion?(error) } }
+    private func finish(_ completion: ConfigurationCompletion, _ error: Error?) { DispatchQueue.main.async { completion.call?(error) } }
 
     private static func json(_ value: Any) throws -> Data { try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys, .fragmentsAllowed]) }
     private static func equal(_ a: [String: Any], _ b: [String: Any]) -> Bool { (try? json(a)) == (try? json(b)) }
@@ -543,6 +560,12 @@ final class AppConfiguration: NSObject {
         put(value, parts: parts.dropFirst(), in: &child)
         if child.isEmpty { object.removeValue(forKey: first) } else { object[first] = child }
     }
+}
+
+/// A reconcile caller's completion on its way to the worker queue and back to the main queue, where it is called once
+/// and never concurrently. The caller's closure need not be Sendable (the signature is unchanged), so it travels in this box.
+private struct ConfigurationCompletion: @unchecked Sendable {
+    let call: ((Error?) -> Void)?
 }
 
 #if os(macOS)

@@ -3,7 +3,7 @@ import SiftCore
 
 /// Sift's side of the shared「配置与更新」layer (Shared/AppLifecycle*.swift, byte copies of swift-shared). This is the
 /// one place that names the product, its release channel and its portable settings. The window
-/// (`AppDelegate.installLifecycle`) and the commands `sift config status|export|import|sync` and
+/// (`AppDelegate.installLifecycle`) and the commands `sift config status|export|import|sync|language` and
 /// `sift update check|install` are both built from it, so they read and write one set of settings.
 ///
 /// The `sift` CLI is the Rust binary in Contents/Resources/bin. These functions belong to the app bundle (its
@@ -105,9 +105,7 @@ enum Lifecycle {
             }
             var seen = Set<String>()
             for action in ShortcutAction.all where action.id != "show" {
-                let stored:String?
-                if let binding = values[action.id] { stored = binding["stored"].flatMap{$0.isEmpty ? nil : $0} }
-                else { stored = action.key.map{GlobalHotkey.Combo(keyCode:$0,modifiers:action.modifiers).stored} }
+                let stored = action.binding(in: values)?.stored
                 if let stored { guard seen.insert((values[action.id]?["scope"] ?? "app") + "/" + stored).inserted else { throw invalid("快捷键配置含重复绑定") } }
             };return
         }
@@ -167,11 +165,12 @@ enum Lifecycle {
 
     // MARK: Command side
 
-    /// `sift config status|export|import|sync …` and `sift update check`, as `main.swift` hands them over.
+    /// `sift config status|export|import|sync|language …` and `sift update check`, as `main.swift` hands them over.
     /// `words` starts at the verb. The work is the shared layer's; this only keeps `sift`'s own conventions:
     /// with --json one JSON object on one line, a failure as {"ok":false,"error":"reason","exit":N} (plus the shared
-    /// layer's `code` and `command`) with the reason also on stderr as `sift: reason`. Exit codes are the shared
-    /// layer's: 0, 1 the operation did not complete, 2 usage or a missing --yes / --force.
+    /// layer's `code` and `command`) with the reason also on stderr as `sift: reason`. `config language` (added
+    /// 2026-11-24) keeps `error` as the shared layer's {code, message}, next to the same fields. Exit codes are the
+    /// shared layer's: 0, 1 the operation did not complete, 2 usage or a missing --yes / --force.
     static func run(_ words: [String]) -> Int32 {
         let json = words.contains("--json")
         let command = words.prefix(2).filter { !$0.hasPrefix("-") }.joined(separator: " ")
@@ -201,7 +200,9 @@ enum Lifecycle {
     private static func fail(_ fields: [String: Any], message: String, exit code: Int32, json: Bool) -> Int32 {
         if json {
             var body = fields
-            body["ok"] = false; body["error"] = message; body["exit"] = Int(code)
+            body["ok"] = false; body["exit"] = Int(code)
+            let object = body["command"] as? String == "config language"
+            body["error"] = object ? ["code": body["code"] ?? "failed", "message": message] as Any : message as Any
             emit(line(body))
         }
         complain(message)

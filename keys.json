@@ -1,0 +1,191 @@
+[
+  {
+    "component": "sift",
+    "mode": "app:Sift",
+    "key": "cmd+,",
+    "description": "打开设置",
+    "source": "Sift 默认键位"
+  },
+  {
+    "component": "sift",
+    "mode": "app:Sift",
+    "key": "cmd+f",
+    "description": "聚焦搜索并全选",
+    "source": "Sift 默认键位"
+  },
+  {
+    "component": "sift",
+    "mode": "app:Sift",
+    "key": "cmd+y",
+    "description": "最近搜索",
+    "source": "Sift 默认键位"
+  },
+  {
+    "component": "sift",
+    "mode": "app:Sift",
+    "key": "cmd+1",
+    "description": "按名称排序",
+    "source": "Sift 默认键位"
+  },
+  {
+    "component": "sift",
+    "mode": "app:Sift",
+    "key": "cmd+2",
+    "description": "按文件夹排序",
+    "source": "Sift 默认键位"
+  },
+  {
+    "component": "sift",
+    "mode": "app:Sift",
+    "key": "cmd+3",
+    "description": "按大小排序",
+    "source": "Sift 默认键位"
+  },
+  {
+    "component": "sift",
+    "mode": "app:Sift",
+    "key": "cmd+4",
+    "description": "按修改时间排序",
+    "source": "Sift 默认键位"
+  },
+  {
+    "component": "sift",
+    "mode": "app:Sift",
+    "key": "cmd+5",
+    "description": "按创建时间排序",
+    "source": "Sift 默认键位"
+  },
+  {
+    "component": "sift",
+    "mode": "app:Sift",
+    "key": "cmd+shift+r",
+    "description": "重建索引",
+    "source": "Sift 默认键位"
+  },
+  {
+    "component": "sift",
+    "mode": "app:Sift",
+    "key": "cmd+o",
+    "description": "打开所选文件",
+    "source": "Sift 默认键位"
+  },
+  {
+    "component": "sift",
+    "mode": "app:Sift",
+    "key": "cmd+r",
+    "description": "在 Finder 中显示",
+    "source": "Sift 默认键位"
+  },
+  {
+    "component": "sift",
+    "mode": "app:Sift",
+    "key": "cmd+shift+c",
+    "description": "复制路径",
+    "source": "Sift 默认键位"
+  },
+  {
+    "component": "sift",
+    "mode": "app:Sift",
+    "key": "cmd+ctrl+shift+n",
+    "description": "复制文件名",
+    "source": "Sift 默认键位"
+  },
+  {
+    "component": "sift",
+    "mode": "app:Sift",
+    "key": "cmd+ctrl+shift+s",
+    "description": "共享…",
+    "source": "Sift 默认键位"
+  },
+  {
+    "component": "sift",
+    "mode": "app:Sift",
+    "key": "cmd+delete",
+    "description": "移到废纸篓",
+    "source": "Sift 默认键位"
+  },
+  {
+    "component": "sift",
+    "mode": "app:Sift",
+    "key": "cmd+i",
+    "description": "文件信息",
+    "source": "Sift 默认键位"
+  },
+  {
+    "component": "sift",
+    "mode": "app:Sift",
+    "key": "cmd+alt+r",
+    "description": "重命名…",
+    "source": "Sift 默认键位"
+  },
+  {
+    "component": "sift",
+    "mode": "app:Sift",
+    "key": "cmd+l",
+    "description": "聚焦搜索框",
+    "source": "Sift 固定导航与系统编辑"
+  },
+  {
+    "component": "sift",
+    "mode": "app:Sift",
+    "key": "cmd+0",
+    "description": "显示搜索窗",
+    "source": "Sift 固定导航与系统编辑"
+  },
+  {
+    "component": "sift",
+    "mode": "app:Sift",
+    "key": "cmd+return",
+    "description": "在 Finder 中显示（列表）",
+    "source": "Sift 固定导航与系统编辑"
+  },
+  {
+    "component": "sift",
+    "mode": "app:Sift",
+    "key": "space",
+    "description": "Quick Look（列表）",
+    "source": "Sift 固定导航与系统编辑"
+  },
+  {
+    "component": "sift",
+    "mode": "app:Sift",
+    "key": "return",
+    "description": "进入结果 / 打开所选文件",
+    "source": "Sift 固定导航与系统编辑"
+  },
+  {
+    "component": "sift",
+    "mode": "app:Sift",
+    "key": "escape",
+    "description": "隐藏搜索窗",
+    "source": "Sift 固定导航与系统编辑"
+  },
+  {
+    "component": "sift",
+    "mode": "app:Sift",
+    "key": "up",
+    "description": "历史 / 上一行",
+    "source": "Sift 固定导航与系统编辑"
+  },
+  {
+    "component": "sift",
+    "mode": "app:Sift",
+    "key": "down",
+    "description": "进入结果 / 下一行",
+    "source": "Sift 固定导航与系统编辑"
+  },
+  {
+    "component": "sift",
+    "mode": "app:Sift",
+    "key": "tab",
+    "description": "移动焦点",
+    "source": "Sift 固定导航与系统编辑"
+  },
+  {
+    "component": "sift",
+    "mode": "app:Sift",
+    "key": "cmd+c",
+    "description": "复制文件对象（列表）或文字（输入框）",
+    "source": "Sift 固定导航与系统编辑"
+  }
+]

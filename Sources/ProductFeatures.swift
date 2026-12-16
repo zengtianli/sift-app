@@ -17,7 +17,9 @@ struct ShortcutAction {
         .init(id: "find", title: "聚焦搜索并全选", selector: "focusSearch:", key: 3, modifiers: .command),
         .init(id: "history", title: "最近搜索", selector: "showHistory:", key: 16, modifiers: .command),
         .init(id: "scope", title: "统一搜索框（旧范围键兼容）", selector: "toggleFolderScope:", key: nil, modifiers: []),
-        .init(id: "case", title: "区分大小写", selector: "toggleCase:", key: 34, modifiers: .command),
+        // ⌘I is Get Info, as in the Finder (owner-standard rule 6, 2026-11-27); Match Case stays in the Search menu
+        // and on the Aa button, with no default key.
+        .init(id: "case", title: "区分大小写", selector: "toggleCase:", key: nil, modifiers: []),
         .init(id: "sort-name", title: "按名称排序", selector: "sortMenu:", key: 18, modifiers: .command, tag: 0),
         .init(id: "sort-folder", title: "按文件夹排序", selector: "sortMenu:", key: 19, modifiers: .command, tag: 1),
         .init(id: "sort-size", title: "按大小排序", selector: "sortMenu:", key: 20, modifiers: .command, tag: 2),
@@ -28,13 +30,25 @@ struct ShortcutAction {
         .init(id: "reveal", title: "在 Finder 中显示", selector: "revealSelection:", key: 15, modifiers: .command, fileAction: true),
         .init(id: "copy-path", title: "复制路径", selector: "copyPaths:", key: 8, modifiers: [.command, .shift], fileAction: true),
         .init(id: "copy-name", title: "复制文件名", selector: "copyNames:", key: 45, modifiers: [.command, .control, .shift], fileAction: true),
-        .init(id: "trash", title: "移到废纸篓…", selector: "moveToTrash:", key: 51, modifiers: .command, fileAction: true),
+        // ⌃⇧⌘S = the system share picker (AirDrop, Mail, WeChat…). skhd takes this key system-wide and, while Sift is in
+        // front, posts cyou.tianli.sift.share-selection instead (AppDelegate.shareFromOutside): the same shareSelection.
+        .init(id: "share", title: "共享…", selector: "shareSelection:", key: 1, modifiers: [.command, .control, .shift], fileAction: true),
+        .init(id: "trash", title: "移到废纸篓", selector: "moveToTrash:", key: 51, modifiers: .command, fileAction: true),
         .init(id: "save-search", title: "保存常用搜索…", selector: "saveCurrentSearch:", key: nil, modifiers: []),
         .init(id: "export", title: "导出搜索结果…", selector: "exportResults:", key: nil, modifiers: []),
-        .init(id: "info", title: "文件信息", selector: "showFileInfo:", key: nil, modifiers: [], fileAction: true),
-        .init(id: "rename", title: "重命名…", selector: "renameSelection:", key: nil, modifiers: [], fileAction: true),
+        .init(id: "info", title: "文件信息", selector: "showFileInfo:", key: 34, modifiers: .command, fileAction: true),
+        .init(id: "rename", title: "重命名…", selector: "renameSelection:", key: 15, modifiers: [.command, .option], fileAction: true),
         .init(id: "help", title: "使用指南与快捷键", selector: "showHelp:", key: nil, modifiers: [])
     ]
+
+    func binding(in overrides: [String: [String: String]]) -> GlobalHotkey.Combo? {
+        if let override = overrides[id] { return override["stored"].flatMap(GlobalHotkey.Combo.init(stored:)) }
+        guard let key else { return nil }
+        let assigned = GlobalHotkey.Combo(keyCode: key, modifiers: modifiers)
+        // An existing custom shortcut takes precedence over the newly introduced Rename (⌥⌘R) and Get Info (⌘I) defaults.
+        if ["rename", "info"].contains(id), overrides.contains(where: { $0.key != id && $0.value["scope"] == "app" && $0.value["stored"] == assigned.stored }) { return nil }
+        return assigned
+    }
 }
 
 final class SiftShortcuts {
@@ -51,8 +65,7 @@ final class SiftShortcuts {
     func scope(_ id: String) -> String { id == "show" ? "global" : overrides[id]?["scope"] ?? "app" }
     func combo(_ action: ShortcutAction) -> GlobalHotkey.Combo? {
         if action.id == "show" { return AppSettings.hotkey }
-        if let binding = overrides[action.id] { return binding["stored"].flatMap(GlobalHotkey.Combo.init(stored:)) }
-        return action.key.map { GlobalHotkey.Combo(keyCode: $0, modifiers: action.modifiers) }
+        return action.binding(in: overrides)
     }
     func list() -> [[String: Any]] {
         ShortcutAction.all.map { action in
@@ -135,31 +148,54 @@ final class SiftShortcuts {
     }
 }
 
+/// MacKit's key catalog (`mackit keys`, `mackit doctor`) reads ~/.config/mackit/keys.d/sift.json. Sift writes the keys
+/// it really has — the person's own bindings over the defaults, and the fixed navigation — to `keys.json` in its support
+/// folder, and keys.d/sift.json is a link to that file. A link, because installers bring keys.d copies in line with the
+/// installed bundle's keys.json (the shared app_replace.sync_keys, after every install through Chapter) and leave links
+/// alone: a plain copy here would get the defaults put back over the person's own bindings (⌥⌘C 复制路径) until Sift
+/// next wrote it. The bundle's Contents/Resources/keys.json is the default table: what this writes with nothing stored
+/// (the UI self-test compares the two).
 enum ShortcutCatalog {
+    static var liveFile: URL { AppDelegate.supportDirectory.appendingPathComponent("keys.json") }
+
     static func write() {
         #if !APP_STORE
         guard !Prefs.readOnly, !Prefs.headless, !Lifecycle.isolated else { return }
         let env = ProcessInfo.processInfo.environment
-        let base = env["XDG_CONFIG_HOME"].map { URL(fileURLWithPath: $0) } ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config")
+        // A side-by-side instance on another support folder does not take the owner's catalog over.
+        guard (env["SIFT_SUPPORT_DIR"] ?? "").isEmpty else { return }
+        let fm = FileManager.default
+        let base = env["XDG_CONFIG_HOME"].map { URL(fileURLWithPath: $0) } ?? fm.homeDirectoryForCurrentUser.appendingPathComponent(".config")
         let directory = base.appendingPathComponent("mackit/keys.d")
-        guard FileManager.default.fileExists(atPath: directory.deletingLastPathComponent().path) else { return }
-        let file = directory.appendingPathComponent("sift.json")
-        if let link = try? FileManager.default.destinationOfSymbolicLink(atPath: file.path) {
-            guard link.hasSuffix("/sift/keys.json") else { return }
-            try? FileManager.default.removeItem(at: file)
-        }
-        let rows = self.rows()
-        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        if let data = try? JSONSerialization.data(withJSONObject: rows, options: [.prettyPrinted,.sortedKeys]) { try? data.write(to: file, options: .atomic) }
+        guard fm.fileExists(atPath: directory.deletingLastPathComponent().path) else { return }
+        let file = directory.appendingPathComponent("sift.json"), live = liveFile
+        let link = try? fm.destinationOfSymbolicLink(atPath: file.path)
+        // Someone pointed it elsewhere on purpose: leave it. The old link to the repository's keys.json is replaced.
+        if let link, link != live.path, !link.hasSuffix("/sift/keys.json") { return }
+        guard let data = try? JSONSerialization.data(withJSONObject: rows(), options: [.prettyPrinted, .sortedKeys]) else { return }
+        do {
+            try fm.createDirectory(at: live.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: live, options: .atomic)
+            guard link != live.path else { return }
+            // A plain copy (what Sift wrote before 2026-11-28) or the old link: a new link beside it, renamed over it.
+            try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+            let temporary = directory.appendingPathComponent(".sift.json.\(getpid()).link")
+            try? fm.removeItem(at: temporary)
+            try fm.createSymbolicLink(at: temporary, withDestinationURL: live)
+            if Darwin.rename(temporary.path, file.path) != 0 { try? fm.removeItem(at: temporary) }
+        } catch {}
         #endif
     }
-    static func rows() -> [[String:String]] {
+    /// The keys Sift has now; `defaults`: the table with nothing stored (the bundle's keys.json, no global key).
+    static func rows(defaults: Bool = false) -> [[String:String]] {
         var rows: [[String: String]] = ShortcutAction.all.compactMap { action in
-            guard let combo = SiftShortcuts.shared.combo(action) else { return nil }
+            let assigned = defaults ? (action.id == "show" ? nil : action.binding(in: [:])) : SiftShortcuts.shared.combo(action)
+            guard let combo = assigned else { return nil }
             let modifiers: [(NSEvent.ModifierFlags, String)] = [(.command, "cmd"), (.option,"alt"), (.control,"ctrl"), (.shift,"shift")]
             let special:[UInt32:String] = [51:"delete",117:"forward-delete",36:"return",76:"enter",48:"tab",53:"escape",49:"space",123:"left",124:"right",125:"down",126:"up",116:"pageup",121:"pagedown"]
             let key = (modifiers.filter { combo.modifiers.contains($0.0) }.map { $0.1 } + [special[combo.keyCode] ?? GlobalHotkey.Combo.keyName(combo.keyCode).lowercased()]).joined(separator: "+")
-            return ["component":"sift", "mode":SiftShortcuts.shared.scope(action.id) == "global" ? "global" : "app:Sift", "key":key, "description":action.title, "source":"Sift 用户设置"]
+            let global = !defaults && SiftShortcuts.shared.scope(action.id) == "global"
+            return ["component":"sift", "mode":global ? "global" : "app:Sift", "key":key, "description":action.title, "source":"Sift 用户设置"]
         }
         let fixed = [("cmd+l","聚焦搜索框"),("cmd+0","显示搜索窗"),("cmd+return","在 Finder 中显示（列表）"),("space","Quick Look（列表）"),("return","进入结果 / 打开所选文件"),("escape","隐藏搜索窗"),("up","历史 / 上一行"),("down","进入结果 / 下一行"),("tab","移动焦点"),("cmd+c","复制文件对象（列表）或文字（输入框）")]
         for (key,description) in fixed where !rows.contains(where:{$0["key"] == key && $0["mode"] == "app:Sift"}) {
@@ -182,6 +218,24 @@ enum SavedSearches {
 }
 
 enum ProductFiles {
+    /// Identify the directory entry itself, including when it is a symbolic link.
+    struct Identity: Codable, Equatable {
+        let device: dev_t
+        let inode: ino_t
+        let birthSeconds: Int
+        let birthNanoseconds: Int
+
+        init(_ url: URL) throws {
+            var entry = stat()
+            guard lstat(url.path, &entry) == 0 else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: [NSFilePathErrorKey: url.path])
+            }
+            device = entry.st_dev
+            inode = entry.st_ino
+            birthSeconds = entry.st_birthtimespec.tv_sec
+            birthNanoseconds = entry.st_birthtimespec.tv_nsec
+        }
+    }
     static func info(_ path: String) throws -> [String: Any] {
         let url = URL(fileURLWithPath: path)
         let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
@@ -196,7 +250,11 @@ enum ProductFiles {
         guard source.path != "/", source.path != NSHomeDirectory(), !name.isEmpty, ![".",".."].contains(name), !name.contains("/"), !name.contains("\0") else { throw NSError(domain:"Sift",code:2,userInfo:[NSLocalizedDescriptionKey:"请输入同一文件夹中的有效名称"]) }
         let target = source.deletingLastPathComponent().appendingPathComponent(name)
         guard target != source else { return source }
-        guard !FileManager.default.fileExists(atPath:target.path) else { throw NSError(domain:"Sift",code:2,userInfo:[NSLocalizedDescriptionKey:"目标名称已存在，未覆盖文件"]) }
-        try FileManager.default.moveItem(at:source,to:target); return target
+        guard renamex_np(source.path, target.path, UInt32(RENAME_EXCL)) == 0 else {
+            let code = errno
+            if code == EEXIST { throw NSError(domain:"Sift",code:2,userInfo:[NSLocalizedDescriptionKey:"目标名称已存在，未覆盖文件"]) }
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(code), userInfo: [NSFilePathErrorKey: source.path])
+        }
+        return target
     }
 }

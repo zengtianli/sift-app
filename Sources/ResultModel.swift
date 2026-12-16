@@ -10,7 +10,7 @@ final class ResultModel {
 
     private let engine: Engine
     private(set) var results: ResultSet?
-    private var pages: [Int: [FileRow]] = [:]
+    private var pages: [Int: [ResultRow]] = [:]
     private var recent: [Int] = []
     private var inFlight: Set<Int> = []
 
@@ -29,24 +29,24 @@ final class ResultModel {
         for (page,rows) in pages { for (offset,row) in rows.enumerated() where indexes.contains(page * Self.pageSize + offset) { paths.insert(row.path) } }
         return paths
     }
-    func cachedRows(in range: Range<Int>) -> [FileRow] {
+    func cachedRows(in range: Range<Int>) -> [ResultRow] {
         range.compactMap { index in
             guard index < count, let rows = pages[index / Self.pageSize], index % Self.pageSize < rows.count else { return nil }
             return rows[index % Self.pageSize]
         }
     }
 
-    func matches(_ results: ResultSet?, pages prepared: [Int: [FileRow]]) -> Bool {
+    func matches(_ results: ResultSet?, pages prepared: [Int: [ResultRow]]) -> Bool {
         count == (results?.count ?? 0) && highlights == (results?.highlights ?? [])
             && prepared.allSatisfy { pages[$0.key] == $0.value }
     }
 
     /// Prepare the visible pages before swapping the result set, so repainting never exposes an empty cache.
-    static func prepare(_ results: ResultSet, engine: Engine, visible: Range<Int>) -> [Int: [FileRow]]? {
+    static func prepare(_ results: ResultSet, engine: Engine, visible: Range<Int>) -> [Int: [ResultRow]]? {
         guard results.count > 0 else { return [:] }
         let lower = min(max(0, visible.lowerBound), results.count - 1)
         let upper = min(max(lower + 1, visible.upperBound), results.count)
-        var prepared: [Int: [FileRow]] = [:]
+        var prepared: [Int: [ResultRow]] = [:]
         for page in (lower / pageSize)...((upper - 1) / pageSize) {
             let start = page * pageSize
             let rows = engine.rows(results, start: start, count: pageSize)
@@ -56,7 +56,7 @@ final class ResultModel {
         return prepared
     }
 
-    func replace(with results: ResultSet?, prepared: [Int: [FileRow]] = [:]) {
+    func replace(with results: ResultSet?, prepared: [Int: [ResultRow]] = [:]) {
         self.results = results
         pages = prepared
         recent = prepared.keys.sorted()
@@ -65,7 +65,7 @@ final class ResultModel {
 
     /// Returns the row if its page is loaded; otherwise schedules the page and
     /// returns nil (the table shows a placeholder until `onRowsLoaded`).
-    func row(at index: Int) -> FileRow? {
+    func row(at index: Int) -> ResultRow? {
         guard index >= 0 && index < count else { return nil }
         let page = index / Self.pageSize
         if let rows = pages[page] {
@@ -78,7 +78,7 @@ final class ResultModel {
     }
 
     /// Synchronous fetch for actions (open, reveal, copy) on selected rows.
-    func rowsNow(_ indexes: IndexSet) -> [FileRow] {
+    func rowsNow(_ indexes: IndexSet) -> [ResultRow] {
         guard let results else { return [] }
         return indexes.compactMap { index in
             if let row = row(at: index) { return row }

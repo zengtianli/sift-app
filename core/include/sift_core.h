@@ -78,4 +78,16 @@ void sift_engine_set_login_item_probe(const SiftEngine *engine, SiftLoginItemPro
 typedef char *(*SiftAppActionHandler)(const char *request);
 void sift_engine_set_action_handler(const SiftEngine *engine, SiftAppActionHandler handler);
 
+// Space window: the same walk as `sift space` (core/src/space.rs), on a background thread.
+// `path` "/" = the Data volume. Poll gives {done, folders, files, allocated, elapsed_ms,
+// error?:{code, message}, root?, real?}; level gives one folder as `sift space <path> --json`
+// prints it (depth 1, the `top` largest, 0 = all), NULL while running or when not kept.
+// Strings are freed with sift_string_free; the job with sift_space_free (cancels and waits).
+typedef struct SiftSpaceJob SiftSpaceJob;
+SiftSpaceJob *sift_space_start(const char *path);
+char *sift_space_poll(const SiftSpaceJob *job);
+char *sift_space_level(const SiftSpaceJob *job, const char *path, uint32_t top);
+void sift_space_cancel(const SiftSpaceJob *job);
+void sift_space_free(SiftSpaceJob *job);
+
 #endif

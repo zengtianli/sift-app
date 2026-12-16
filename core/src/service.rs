@@ -22,7 +22,7 @@ pub type LoginItemProbe = extern "C" fn() -> i32;
 
 /// What only the app process can do for the `sift` CLI, in the app's own code and with
 /// the app's own permissions: moving files to the Trash, the global shortcut, the login
-/// item (Sources/AppActions.swift, the functions the window's menu and Settings buttons
+/// item, the menu bar icon, the redacted diagnostics (Sources/AppActions.swift, the functions the window's menu and Settings buttons
 /// call). One JSON request in, one JSON reply out as a `malloc`ed C string that the
 /// caller frees with `free`; NULL when nothing could be answered. Called on the socket
 /// thread of the request.
@@ -83,7 +83,8 @@ impl Service {
         *self.app_action.lock().unwrap() = handler;
     }
 
-    /// `sift trash`, `sift hotkey …`, `sift login-item …`: handed to the app as they came.
+    /// `sift trash`, `sift hotkey …`, `sift login-item …`, `sift menu-bar …`, `sift diagnostics`,
+    /// `sift feedback`: handed to the app as they came.
     /// The reply is the app's own JSON object (`ok`, and on failure `code` and `error`).
     pub fn app_action(&self, request: &Value) -> Result<Value> {
         // Copied out, so the lock is not held while the app works (a Trash move can take a while).
@@ -105,8 +106,12 @@ impl Service {
     /// The single settings-change path: normalize, save `config.json`, and re-index
     /// when the settings changed. The Settings window's Save (FFI) and
     /// `sift config set` (socket) both land here.
-    pub fn apply_settings(&self, new: Config, dry_run: bool) -> Result<SettingsChange> {
+    ///
+    /// The window edits the index scope only, so what `sift dups` must leave alone is
+    /// kept as it is (its payload does not carry `dups_exclude`).
+    pub fn apply_settings(&self, mut new: Config, dry_run: bool) -> Result<SettingsChange> {
         let mut current = self.engine.settings().lock().unwrap();
+        new.dups_exclude = current.dups_exclude.clone();
         Self::apply_locked(&self.engine, &mut current, new, dry_run)
     }
 
@@ -123,7 +128,8 @@ impl Service {
         new.support_dir = current.support_dir.clone();
         let new = new.validated()?;
         let changed = new != *current;
-        if changed && engine.status.paused.load(Ordering::Relaxed) { anyhow::bail!("索引已暂停，请先恢复后修改索引范围；原配置未修改"); }
+        let reindex = !new.same_index(current);
+        if reindex && engine.status.paused.load(Ordering::Relaxed) { anyhow::bail!("索引已暂停，请先恢复后修改索引范围；原配置未修改"); }
         if dry_run {
             return Ok(SettingsChange { changed, reindexing: false, saved: false, dry_run: true, config: new });
         }
@@ -131,11 +137,11 @@ impl Service {
         // is replaced by what the user confirmed.
         new.save()?;
         engine.status.configuration_error.lock().unwrap().clear();
-        if changed {
-            *current = new.clone();
+        *current = new.clone();
+        if reindex {
             engine.reconfigure(new.clone());
         }
-        Ok(SettingsChange { changed, reindexing: changed, saved: true, dry_run: false, config: new })
+        Ok(SettingsChange { changed, reindexing: reindex, saved: true, dry_run: false, config: new })
     }
 
     /// Why quitting now would lose work, if it would: a full walk (manual re-index,
@@ -167,6 +173,11 @@ impl Service {
             "rescans": s.rescans.load(Ordering::Relaxed),
             "walks": s.walks.load(Ordering::Relaxed),
             "last_walk": s.last_walk.load(Ordering::Relaxed),
+            "last_audit": match s.audit_at.load(Ordering::Relaxed) {
+                0 => serde_json::Value::Null,
+                at => serde_json::json!({ "at": at, "before": s.audit_before.load(Ordering::Relaxed),
+                    "after": s.audit_after.load(Ordering::Relaxed) }),
+            },
             "rebuild_required": s.rebuild_required.load(Ordering::Relaxed),
             "rebuild_reason": *s.rebuild_reason.lock().unwrap(),
             "repairing": s.repairing.load(Ordering::Relaxed),

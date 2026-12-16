@@ -20,6 +20,7 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/bin"
 cp Info.plist "$APP/Contents/Info.plist"
 cp Resources/AppIcon.icns "$APP/Contents/Resources/"
 cp Resources/UI.*.json "$APP/Contents/Resources/"
+cp keys.json "$APP/Contents/Resources/keys.json"
 for CATALOG in Resources/*.xcstrings; do
   xcrun xcstringstool compile "$CATALOG" --output-directory "$APP/Contents/Resources"
 done

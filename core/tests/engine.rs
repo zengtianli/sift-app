@@ -52,7 +52,7 @@ fn bounded_search_pages_survive_live_unrelated_writes() {
     let root = unique_dir("atomic-page");
     let support = unique_dir("atomic-support");
     for i in 0..50 { fs::write(root.join(format!("stable-{i:03}.txt")), "x").unwrap(); }
-    let config = Config { root: root.clone(), ignore_paths: vec![], include_paths: vec![], support_dir: support.clone() }.normalized();
+    let config = Config { root: root.clone(), ignore_paths: vec![], include_paths: vec![], dups_exclude: vec![], support_dir: support.clone() }.normalized();
     config.save().unwrap();
     let engine = Engine::start(config);
     wait_until("page index ready", Duration::from_secs(30), || engine.status.state() == EngineState::Ready);
@@ -92,6 +92,7 @@ fn engine_search_sort_live_update_socket_and_snapshot() {
         root: root.clone(),
         ignore_paths: vec![root.join("skipped")],
         include_paths: vec![],
+        dups_exclude: vec![],
         support_dir: support.clone(),
     }
     .normalized();

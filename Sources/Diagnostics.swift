@@ -35,12 +35,17 @@ enum SiftDiagnostics {
         value["diagnostic_scope"] = String(localized: "Search history, file contents, result paths, and index scope are excluded.")
         return value
     }
+    /// The file Export Diagnostics… writes; `sift diagnostics` gets these bytes over the socket.
+    static func diagnostics(_ engine:Engine) throws -> Data { try document(redacted(engine.details())) }
+    /// The file Report an Issue… writes; `sift feedback` gets these bytes. Neither sends anything.
+    static func report(_ note:String,_ engine:Engine) throws -> Data { try document(["description":note,"diagnostics":redacted(engine.details())]) }
+    private static func document(_ value:[String:Any]) throws -> Data { try JSONSerialization.data(withJSONObject:value,options:[.prettyPrinted,.sortedKeys]) }
     static func export(engine:Engine,window:NSWindow?) {
         guard !Prefs.dryRun("export diagnostics",[]),let window else { return }
         let panel = NSSavePanel();panel.nameFieldStringValue = "Sift-diagnostics.json"
         panel.beginSheetModal(for:window) { response in
             guard response == .OK,let url = panel.url else { return }
-            do { let data = try JSONSerialization.data(withJSONObject:redacted(engine.details()),options:[.prettyPrinted,.sortedKeys]);try data.write(to:url,options:.atomic) }
+            do { try diagnostics(engine).write(to:url,options:.atomic) }
             catch { NSApp.presentError(SiftText.error(error)) }
         }
     }
@@ -55,7 +60,7 @@ enum SiftDiagnostics {
             let panel = NSSavePanel();panel.nameFieldStringValue = "Sift-feedback.json"
             panel.beginSheetModal(for:window) { result in
                 guard result == .OK,let url = panel.url else { return }
-                do { let data = try JSONSerialization.data(withJSONObject:["description":note,"diagnostics":redacted(engine.details())],options:[.prettyPrinted,.sortedKeys]);try data.write(to:url,options:.atomic) }
+                do { try report(note,engine).write(to:url,options:.atomic) }
                 catch { NSApp.presentError(SiftText.error(error)) }
             }
         }

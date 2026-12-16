@@ -511,3 +511,111 @@ pub unsafe extern "C" fn sift_engine_set_action_handler(
         engine.service.set_app_action_handler(handler);
     }
 }
+
+// ── Space window: the same walk as `sift space` (crate::space), run in the background ──
+
+pub struct SiftSpaceJob {
+    progress: Arc<crate::space::Progress>,
+    result: Arc<std::sync::Mutex<Option<Result<crate::space::Tree, crate::space::Failure>>>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    started: std::time::Instant,
+}
+
+/// Starts measuring `path` (`/` = the Data volume) on a background thread.
+///
+/// # Safety
+/// `path` must be a valid C string. Free the job with `sift_space_free`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sift_space_start(path: *const c_char) -> *mut SiftSpaceJob {
+    let path = unsafe { opt_str(path) }.unwrap_or_else(|| "/".into());
+    let progress = Arc::new(crate::space::Progress::default());
+    let result = Arc::new(std::sync::Mutex::new(None));
+    let thread = {
+        let (progress, result) = (Arc::clone(&progress), Arc::clone(&result));
+        std::thread::Builder::new()
+            .name("sift-space".into())
+            .spawn(move || {
+                let options = crate::space::Options { deadline: None, full_disk_access: service::has_full_disk_access() };
+                let measured = crate::space::measure(std::path::Path::new(&path), &options, &progress);
+                *result.lock().unwrap() = Some(measured);
+            })
+            .ok()
+    };
+    Box::into_raw(Box::new(SiftSpaceJob { progress, result, thread, started: std::time::Instant::now() }))
+}
+
+/// `{done, folders, files, allocated, elapsed_ms, error?:{code, message}}`.
+///
+/// # Safety
+/// `job` must come from `sift_space_start`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sift_space_poll(job: *const SiftSpaceJob) -> *mut c_char {
+    let Some(job) = (unsafe { job.as_ref() }) else { return ptr::null_mut() };
+    let mut out = serde_json::json!({
+        "done": false,
+        "folders": job.progress.folders.load(Ordering::Relaxed),
+        "files": job.progress.files.load(Ordering::Relaxed),
+        "allocated": job.progress.allocated.load(Ordering::Relaxed),
+        "elapsed_ms": job.started.elapsed().as_millis() as u64,
+    });
+    match &*job.result.lock().unwrap() {
+        None if job.thread.is_none() => {
+            out["done"] = true.into();
+            out["error"] = serde_json::json!({"code": "failed", "message": "cannot start the walk"});
+        }
+        None => {}
+        Some(Ok(tree)) => {
+            out["done"] = true.into();
+            out["root"] = tree.shown.clone().into();
+            out["real"] = tree.real.to_string_lossy().into_owned().into();
+        }
+        Some(Err(failure)) => {
+            out["done"] = true.into();
+            out["error"] = serde_json::json!({"code": failure.code(), "message": failure.message()});
+        }
+    }
+    to_c(&out.to_string())
+}
+
+/// One measured folder and its items, as `sift space <path> --json` prints it (depth 1),
+/// the `top` largest (0 = all). NULL while the walk runs or when `path` was not kept.
+///
+/// # Safety
+/// `job` must come from `sift_space_start`; `path` a valid C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sift_space_level(job: *const SiftSpaceJob, path: *const c_char, top: u32) -> *mut c_char {
+    let (Some(job), Some(path)) = (unsafe { job.as_ref() }, unsafe { opt_str(path) }) else { return ptr::null_mut() };
+    let guard = job.result.lock().unwrap();
+    let Some(Ok(tree)) = &*guard else { return ptr::null_mut() };
+    match tree.level(std::path::Path::new(&path), 1, top as usize) {
+        Some(level) => to_c(&level.to_string()),
+        None => ptr::null_mut(),
+    }
+}
+
+/// Asks the walk to stop; `sift_space_poll` then reports `cancelled`.
+///
+/// # Safety
+/// `job` must come from `sift_space_start`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sift_space_cancel(job: *const SiftSpaceJob) {
+    if let Some(job) = unsafe { job.as_ref() } {
+        job.progress.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Stops the walk if it still runs, waits for it and frees everything.
+///
+/// # Safety
+/// `job` must come from `sift_space_start` and not be used afterwards.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sift_space_free(job: *mut SiftSpaceJob) {
+    if job.is_null() {
+        return;
+    }
+    let mut job = unsafe { Box::from_raw(job) };
+    job.progress.cancel.store(true, Ordering::Relaxed);
+    if let Some(thread) = job.thread.take() {
+        let _ = thread.join();
+    }
+}

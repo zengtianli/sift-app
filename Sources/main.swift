@@ -1,6 +1,6 @@
 import AppKit
 
-// `sift config status|export|import|sync …` and `sift update check`: the `sift` CLI (core/src/bin/sift.rs) starts this
+// `sift config status|export|import|sync|language …` and `sift update check`: the `sift` CLI (core/src/bin/sift.rs) starts this
 // executable with the words after `sift`, and the shared command layer answers on the window's own configuration
 // and update source (Lifecycle). It returns here, before any NSApplication exists: no window, no Dock icon, no
 // engine, no index. A Sift that is already running is not touched; it follows through AppLifecycleCLI.follow.
@@ -25,8 +25,8 @@ if Prefs.lifecycleSelfTest { LifecycleSelfTest.prepareEnvironment(arguments: lau
 #endif
 
 // The menu bar icon is on unless turned off in Settings: its drop-down (⌃⌥S) holds Quit for the menu-bar-resident app.
-UserDefaults.standard.register(defaults: ["menuBar": true])
-let app = NSApplication.shared
+UserDefaults.standard.register(defaults: [MenuBarSetting.key: true])
+let app = Prefs.readOnly ? OffscreenApplication.shared : NSApplication.shared
 let delegate = AppDelegate()
 app.delegate = delegate
 app.setActivationPolicy(Prefs.readOnly || Prefs.headless || Prefs.lifecycleSelfTest ? .prohibited : .regular)

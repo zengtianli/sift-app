@@ -18,6 +18,38 @@
         }
       }
     },
+    "%@ 个文件夹没有权限读取，大小没算进去": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ 个文件夹没有权限读取，大小没算进去"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ folders could not be read; their sizes are not included"
+          }
+        }
+      }
+    },
+    "%@ 个文件夹要完全磁盘访问才能算进来": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ 个文件夹要完全磁盘访问才能算进来"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ folders need Full Disk Access to be included"
+          }
+        }
+      }
+    },
     "About Sift": {
       "extractionState": "manual",
       "localizations": {
@@ -987,6 +1019,23 @@
         }
       }
     },
+    "Share…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Share…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "共享…"
+          }
+        }
+      }
+    },
     "Show All": {
       "extractionState": "manual",
       "localizations": {
@@ -1327,6 +1376,22 @@
         }
       }
     },
+    "上一层": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "上一层"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Up One Level"
+          }
+        }
+      }
+    },
     "与 Sift 的另一操作重复，请先清除那个绑定": {
       "extractionState": "manual",
       "localizations": {
@@ -1395,6 +1460,103 @@
         }
       }
     },
+    "修改时间": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "修改时间"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Modified"
+          }
+        }
+      }
+    },
+    "倒掉废纸篓后才腾出 %@": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "倒掉废纸篓后才腾出 %@"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Frees %@ once the Trash is emptied"
+          }
+        }
+      }
+    },
+    "共享…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Share…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "共享…"
+          }
+        }
+      }
+    },
+    "其余 %@ 项（各不到 1 MB，或排在后面）": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "其余 %@ 项（各不到 1 MB，或排在后面）"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ other items (each under 1 MB, or further down)"
+          }
+        }
+      }
+    },
+    "删了能腾": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "删了能腾"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Frees if Deleted"
+          }
+        }
+      }
+    },
+    "删了能腾：只算不和别的文件共用的部分（APFS 克隆共用磁盘块，删掉其中一份腾不出空间）；同一文件夹里互为克隆的两份都算共用，删整个文件夹可能腾得更多。硬链接只算一次。": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "删了能腾：只算不和别的文件共用的部分（APFS 克隆共用磁盘块，删掉其中一份腾不出空间）；同一文件夹里互为克隆的两份都算共用，删整个文件夹可能腾得更多。硬链接只算一次。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Frees if Deleted counts only blocks no other file shares (APFS clones share blocks, so deleting one copy frees nothing). Two clones of each other in the same folder both count as shared, so deleting the whole folder can free more. Hard links are counted once."
+          }
+        }
+      }
+    },
     "区分大小写": {
       "extractionState": "manual",
       "localizations": {
@@ -1412,6 +1574,38 @@
         }
       }
     },
+    "占用": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "占用"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Usage"
+          }
+        }
+      }
+    },
+    "占用 %@ · 删了能腾 %@ · %@ 个文件": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "占用 %@ · 删了能腾 %@ · %@ 个文件"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ on disk · frees %@ if deleted · %@ files"
+          }
+        }
+      }
+    },
     "原配置已保留": {
       "extractionState": "manual",
       "localizations": {
@@ -1425,6 +1619,38 @@
           "stringUnit": {
             "state": "translated",
             "value": "原配置已保留"
+          }
+        }
+      }
+    },
+    "取消": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "取消"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cancel"
+          }
+        }
+      }
+    },
+    "名称": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "名称"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Name"
           }
         }
       }
@@ -1497,6 +1723,22 @@
         }
       }
     },
+    "宗卷 %@，可用 %@": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "宗卷 %@，可用 %@"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "volume %@, %@ available"
+          }
+        }
+      }
+    },
     "导出搜索结果…": {
       "extractionState": "manual",
       "localizations": {
@@ -1531,6 +1773,22 @@
         }
       }
     },
+    "已取消": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已取消"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cancelled"
+          }
+        }
+      }
+    },
     "常用搜索格式无效": {
       "extractionState": "manual",
       "localizations": {
@@ -1544,6 +1802,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "常用搜索格式无效"
+          }
+        }
+      }
+    },
+    "废纸篓项目或原文件夹已更换": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The item in the Trash or its original folder has changed."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "废纸篓项目或原文件夹已更换"
           }
         }
       }
@@ -1820,6 +2095,22 @@
         }
       }
     },
+    "文件数": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "文件数"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Files"
+          }
+        }
+      }
+    },
     "新组合已被占用，原快捷键保留": {
       "extractionState": "manual",
       "localizations": {
@@ -1939,6 +2230,22 @@
         }
       }
     },
+    "正在计算… %@ 个文件夹，%@ 个文件，已计 %@": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在计算… %@ 个文件夹，%@ 个文件，已计 %@"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Measuring… %@ folders, %@ files, %@ so far"
+          }
+        }
+      }
+    },
     "目标名称已存在，未覆盖文件": {
       "extractionState": "manual",
       "localizations": {
@@ -1956,6 +2263,22 @@
         }
       }
     },
+    "移到废纸篓": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "移到废纸篓"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Move to Trash"
+          }
+        }
+      }
+    },
     "移到废纸篓…": {
       "extractionState": "manual",
       "localizations": {
@@ -1969,6 +2292,54 @@
           "stringUnit": {
             "state": "translated",
             "value": "移到废纸篓…"
+          }
+        }
+      }
+    },
+    "空间": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "空间"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Space"
+          }
+        }
+      }
+    },
+    "空间…": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "空间…"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Space…"
+          }
+        }
+      }
+    },
+    "算完了，用时 %@ 秒": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "算完了，用时 %@ 秒"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Done in %@ s"
           }
         }
       }
@@ -2143,6 +2514,22 @@
         }
       }
     },
+    "计算失败：%@": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "计算失败：%@"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not measure: %@"
+          }
+        }
+      }
+    },
     "该组合用于固定窗口导航，请选择其他组合": {
       "extractionState": "manual",
       "localizations": {
@@ -2211,6 +2598,22 @@
         }
       }
     },
+    "选择文件夹…": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "选择文件夹…"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose Folder…"
+          }
+        }
+      }
+    },
     "配置无法读取，已保留最后有效范围；没有有效备份时不搜索磁盘。请在设置中修复": {
       "extractionState": "manual",
       "localizations": {
@@ -2258,6 +2661,38 @@
           "stringUnit": {
             "state": "translated",
             "value": "重建索引"
+          }
+        }
+      }
+    },
+    "重新计算": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重新计算"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Measure Again"
+          }
+        }
+      }
+    },
+    "（没有权限读取）": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "（没有权限读取）"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "(could not be read)"
           }
         }
       }

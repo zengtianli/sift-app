@@ -1,5 +1,4 @@
 import AppKit
-import Quartz
 
 /// Result list keys, laid out like Cardinal's: Space previews, ↑ on the first
 /// row returns to the search field, Esc hides. ↩ opens and ⌘↩ reveals (Sift extras).
@@ -50,6 +49,12 @@ final class SearchWindowController: NSWindowController, NSWindowDelegate, NSSear
     private let statusLabel = NSTextField(labelWithString: "")
     private let countLabel = NSTextField(labelWithString: "")
     private let accessButton = NSButton()
+    /// “已移到废纸篓 N 项 · ⌘Z 放回” with Undo beside it (the shared UndoNotice): ⌘Z and Undo are one step, run once.
+    /// While it speaks it takes the status line's place; then the index status comes back.
+    private lazy var undoNotice = UndoNotice(undoManager: { [weak self] in self?.window?.undoManager })
+    private lazy var undoBar = UndoNoticeBar(notice: undoNotice)
+    /// What a verification run asked the context menu for instead of doing it (“open a.txt”, Prefs.dryRun).
+    private(set) var requestsForTesting: [String] = []
     private let typeFilter = NSPopUpButton()
     private let dateFilter = NSPopUpButton()
     private let sizeFilter = NSPopUpButton()
@@ -116,7 +121,7 @@ final class SearchWindowController: NSWindowController, NSWindowDelegate, NSSear
         caseButton.setButtonType(.pushOnPushOff)
         caseButton.bezelStyle = .texturedRounded
         caseButton.title = "Aa"
-        caseButton.toolTip = String(localized: "Match case (⌘I)", table: "Search")
+        caseButton.toolTip = String(localized: "Match Case", table: "Settings")
         caseButton.state = caseInsensitive ? .off : .on
         caseButton.target = self
         caseButton.action = #selector(toggleCaseFromButton)
@@ -167,7 +172,12 @@ final class SearchWindowController: NSWindowController, NSWindowDelegate, NSSear
         accessButton.isHidden = true
         #endif
 
-        let bottom = NSStackView(views: [statusLabel, accessButton, countLabel])
+        undoBar.isHidden = true
+        undoNotice.watch { [weak self] notice in
+            self?.statusLabel.isHidden = !notice.text.isEmpty
+            self?.undoBar.isHidden = notice.text.isEmpty
+        }
+        let bottom = NSStackView(views: [statusLabel, undoBar, accessButton, countLabel])
         bottom.orientation = .horizontal
         bottom.spacing = 8
         bottom.translatesAutoresizingMaskIntoConstraints = false
@@ -242,9 +252,12 @@ final class SearchWindowController: NSWindowController, NSWindowDelegate, NSSear
         table.onReveal = { [weak self] in self?.revealSelection(nil) }
         table.onTrash = { [weak self] in self?.moveToTrash(nil) }
         table.setDraggingSourceOperationMask(.copy, forLocal: false)
-        let menu = NSMenu()
-        menu.delegate = self
-        table.menu = menu
+        // Right-click: the shared file-row menu (FileRow.menu) on the clicked row, or on the selection when the clicked
+        // row is selected (actionRows, as the Finder does); nothing on empty space.
+        table.menu = fileMenu { [weak self] in
+            guard let self, self.table.clickedRow >= 0 else { return [] }
+            return self.actionRows().map { URL(fileURLWithPath: $0.path) }
+        }
     }
 
     // MARK: Offscreen snapshot (verification without touching the screen)
@@ -349,7 +362,7 @@ final class SearchWindowController: NSWindowController, NSWindowDelegate, NSSear
     func rowNamesForTesting(limit: Int) -> [String] {
         model.rowsNow(IndexSet(integersIn: 0..<min(limit, model.count))).map(\.name)
     }
-    func rowsForTesting(limit: Int) -> [FileRow] { model.rowsNow(IndexSet(integersIn: 0..<min(limit, model.count))) }
+    func rowsForTesting(limit: Int) -> [ResultRow] { model.rowsNow(IndexSet(integersIn: 0..<min(limit, model.count))) }
     var caseInsensitiveForTesting: Bool { caseInsensitive }
     var caseButtonOnForTesting: Bool { caseButton.state == .on }
     var folderVisibleForTesting: Bool { false }
@@ -357,7 +370,7 @@ final class SearchWindowController: NSWindowController, NSWindowDelegate, NSSear
     var historyForTesting: [String] { history.items }
     var searchFieldForTesting: NSSearchField { searchField }
     var hideRequestsForTesting = 0
-    var cachedVisibleRowsForTesting: [FileRow] { model.cachedRows(in: visibleRange) }
+    var cachedVisibleRowsForTesting: [ResultRow] { model.cachedRows(in: visibleRange) }
     func refreshResultsForTesting() { runSearch(preserveSelection: true) }
     func retryBackgroundRefreshForTesting() { retryIfLatest(generation, preserveSelection: true) }
     func moveSelectionForTesting(by delta: Int) { moveSelection(by: delta) }
@@ -370,7 +383,7 @@ final class SearchWindowController: NSWindowController, NSWindowDelegate, NSSear
         let files = Format.count(status.files)
         countLabel.stringValue = status.state == .ready ? Self.fileCountText(status.files, files) : "\(SiftText.title(status.state.label)) · \(files)"
         updateStatusLabel(details)
-        return (status.state, countLabel.stringValue, statusLabel.stringValue)
+        return (status.state, countLabel.stringValue, undoNotice.text.isEmpty ? statusLabel.stringValue : undoNotice.text)
     }
 
     func writeSnapshot(to url: URL) throws {
@@ -431,9 +444,7 @@ final class SearchWindowController: NSWindowController, NSWindowDelegate, NSSear
         if Prefs.dryRun("hide window", []) { return }
         window?.orderOut(nil)
         stopStatusUpdates()
-        if QLPreviewPanel.sharedPreviewPanelExists(), QLPreviewPanel.shared().isVisible {
-            QLPreviewPanel.shared().orderOut(nil)
-        }
+        if window?.nextResponder === QuickPreview.shared { QuickPreview.shared.close() }
         NSApp.hide(nil)
     }
 
@@ -496,6 +507,7 @@ final class SearchWindowController: NSWindowController, NSWindowDelegate, NSSear
     }
 
     private func updateStatusLabel(_ currentDetails: [String: Any]? = nil) {
+        statusLabel.toolTip = nil
         let details = currentDetails ?? engine.indexDetails()
         if let problem = details["configuration_error"] as? String,!problem.isEmpty {
             statusLabel.stringValue = SiftText.title(problem);statusLabel.textColor = .systemRed;return
@@ -643,7 +655,7 @@ final class SearchWindowController: NSWindowController, NSWindowDelegate, NSSear
             // for the index to load, and that wait is not the search's cost.
             var millis = 0.0
             var located: IndexSet?
-            var prepared: [Int: [FileRow]] = [:]
+            var prepared: [Int: [ResultRow]] = [:]
             if case .results(let set) = outcome {
                 millis = set.searchMillis
                 if let sortKey {
@@ -697,7 +709,7 @@ final class SearchWindowController: NSWindowController, NSWindowDelegate, NSSear
         }
     }
 
-    private func apply(_ results: ResultSet?, generation gen: Int, millis: Double, prepared: [Int: [FileRow]] = [:], background: Bool = false) {
+    private func apply(_ results: ResultSet?, generation gen: Int, millis: Double, prepared: [Int: [ResultRow]] = [:], background: Bool = false) {
         guard gen == generation else { return }
         appliedGeneration = gen
         lastQueryMillis = millis
@@ -715,7 +727,7 @@ final class SearchWindowController: NSWindowController, NSWindowDelegate, NSSear
         }
         selectionPaths = model.cachedPaths(table.selectedRowIndexes)
         updateStatusLabel()
-        if !unchanged { refreshQuickLook() }
+        if !unchanged { QuickPreview.shared.refresh() }
     }
 
     private func rowsArrived(_ range: Range<Int>) {
@@ -726,9 +738,8 @@ final class SearchWindowController: NSWindowController, NSWindowDelegate, NSSear
         guard lo < hi else { return }
         table.reloadData(forRowIndexes: IndexSet(integersIn: lo..<hi),
                          columnIndexes: IndexSet(integersIn: 0..<table.numberOfColumns))
-        if QLPreviewPanel.sharedPreviewPanelExists(), QLPreviewPanel.shared().isVisible,
-           table.selectedRowIndexes.contains(where: { range.contains($0) }) {
-            refreshQuickLook()
+        if QuickPreview.shared.isVisible, table.selectedRowIndexes.contains(where: { range.contains($0) }) {
+            QuickPreview.shared.refresh()
         }
     }
 
@@ -911,7 +922,7 @@ final class SearchWindowController: NSWindowController, NSWindowDelegate, NSSear
         return cell
     }
 
-    func tableViewSelectionDidChange(_ notification: Notification) { selectionPaths = model.cachedPaths(table.selectedRowIndexes);refreshQuickLook() }
+    func tableViewSelectionDidChange(_ notification: Notification) { selectionPaths = model.cachedPaths(table.selectedRowIndexes);QuickPreview.shared.refresh() }
 
     func tableView(_ tableView: NSTableView, pasteboardWriterForRow row: Int) -> NSPasteboardWriting? {
         guard let item = model.row(at: row) else { return nil }
@@ -920,13 +931,13 @@ final class SearchWindowController: NSWindowController, NSWindowDelegate, NSSear
 
     // MARK: Actions
 
-    private var selectedRows: [FileRow] {
+    private var selectedRows: [ResultRow] {
         var indexes = table.selectedRowIndexes
         if indexes.isEmpty, table.clickedRow >= 0 { indexes = IndexSet(integer: table.clickedRow) }
         return model.rowsNow(indexes).filter { !$0.path.isEmpty }
     }
 
-    private func actionRows() -> [FileRow] {
+    private func actionRows() -> [ResultRow] {
         let clicked = table.clickedRow
         if clicked >= 0, !table.selectedRowIndexes.contains(clicked) {
             return model.rowsNow(IndexSet(integer: clicked))
@@ -934,63 +945,136 @@ final class SearchWindowController: NSWindowController, NSWindowDelegate, NSSear
         return selectedRows
     }
 
-    @objc func openSelection(_ sender: Any?) {
-        let rows = actionRows()
-        guard !rows.isEmpty else { NSSound.beep(); return }
-        history.record(searchField.stringValue)
-        if Prefs.dryRun("open", rows.map(\.path)) { return }
-        for row in rows { NSWorkspace.shared.open(URL(fileURLWithPath: row.path)) }
+    /// The rows a command acts on, as files: the right-clicked row, or the selection (`actionRows`).
+    private func actionURLs() -> [URL] { actionRows().map { URL(fileURLWithPath: $0.path) } }
+
+    /// In verification runs, note the request instead of doing it (Prefs.dryRun; the context menu check reads it).
+    private func dry(_ action: String, _ urls: [URL]) -> Bool {
+        guard Prefs.dryRun(action, urls.map(\.path)) else { return false }
+        requestsForTesting.append(([action] + urls.map(\.lastPathComponent)).joined(separator: " "))
+        return true
     }
 
-    @objc func revealSelection(_ sender: Any?) {
-        let rows = actionRows()
-        guard !rows.isEmpty else { NSSound.beep(); return }
+    // The File menu, the list's keys and the context menu (FileRow.Effects below) run these same functions.
+    @objc func openSelection(_ sender: Any?) { open(actionURLs()) }
+
+    private func open(_ urls: [URL]) {
+        guard !urls.isEmpty else { NSSound.beep(); return }
         history.record(searchField.stringValue)
-        if Prefs.dryRun("reveal", rows.map(\.path)) { return }
-        NSWorkspace.shared.activateFileViewerSelecting(rows.map { URL(fileURLWithPath: $0.path) })
+        if dry("open", urls) { return }
+        for url in urls { NSWorkspace.shared.open(url) }
     }
 
-    @objc func copyPaths(_ sender: Any?) {
-        let rows = actionRows()
-        guard !rows.isEmpty, !Prefs.dryRun("copy paths", rows.map(\.path)) else { return }
+    @objc func revealSelection(_ sender: Any?) { reveal(actionURLs()) }
+
+    private func reveal(_ urls: [URL]) {
+        guard !urls.isEmpty else { NSSound.beep(); return }
+        history.record(searchField.stringValue)
+        if dry("reveal", urls) { return }
+        NSWorkspace.shared.activateFileViewerSelecting(urls)
+    }
+
+    @objc func copyPaths(_ sender: Any?) { copyPathText(actionURLs()) }
+
+    private func copyPathText(_ urls: [URL]) {
+        guard !urls.isEmpty, !dry("copy paths", urls) else { return }
         let pb = NSPasteboard.general
         pb.clearContents()
-        pb.setString(rows.map(\.path).joined(separator: "\n"), forType: .string)
+        pb.setString(urls.map(\.path).joined(separator: "\n"), forType: .string)
     }
 
     @objc func copyNames(_ sender: Any?) {
         let rows = actionRows()
-        guard !rows.isEmpty, !Prefs.dryRun("copy names", rows.map(\.path)) else { return }
+        copyNameText(rows.map { URL(fileURLWithPath: $0.path) }, names: rows.map(\.name))
+    }
+
+    /// `names`: the rows' own names (the File menu); the context menu passes only the files and takes their names.
+    private func copyNameText(_ urls: [URL], names: [String]? = nil) {
+        guard !urls.isEmpty, !dry("copy names", urls) else { return }
         let pb = NSPasteboard.general
         pb.clearContents()
-        pb.setString(rows.map(\.name).joined(separator: "\n"), forType: .string)
+        pb.setString((names ?? urls.map(\.lastPathComponent)).joined(separator: "\n"), forType: .string)
+    }
+
+    /// ⌃⇧⌘S / File › Share… / skhd's share-selection notification (AppDelegate.shareFromOutside): the system share
+    /// picker for the selection, beside its row.
+    @objc func shareSelection(_ sender: Any?) { share(actionURLs()) }
+
+    /// Whether the outside ⌃⇧⌘S (skhd's notification, not a menu key) has something to share.
+    var hasSelectionToShare: Bool { !table.selectedRowIndexes.isEmpty }
+
+    private func share(_ urls: [URL]) {
+        guard !urls.isEmpty else { NSSound.beep(); return }
+        // A link is shared as the file it points to (AirDrop and Mail would otherwise send the link itself).
+        let files = urls.map { $0.resolvingSymlinksInPath() }
+        if dry("share", files) { return }
+        let clicked = table.clickedRow
+        Self.presentSharePicker(files, row: clicked >= 0 ? clicked : table.selectedRowIndexes.first ?? -1, in: table)
+    }
+
+    /// NSSharingServicePicker (AirDrop, Mail, Messages, WeChat…) under `row` of `table`, or under the visible list when
+    /// there is no such row; the search window and Window › Space… both show it this way.
+    static func presentSharePicker(_ urls: [URL], row: Int, in table: NSTableView) {
+        guard !urls.isEmpty else { return }
+        var anchor = table.visibleRect
+        if row >= 0, row < table.numberOfRows {
+            table.scrollRowToVisible(row)
+            anchor = table.rect(ofRow: row).intersection(table.visibleRect)
+            if anchor.isEmpty { anchor = table.visibleRect }
+        }
+        NSSharingServicePicker(items: urls.map { $0 as NSURL }).show(relativeTo: anchor, of: table, preferredEdge: .minY)
     }
 
     /// ⌘C: copies files when the table has focus, text otherwise.
-    @objc func copy(_ sender: Any?) {
-        let rows = actionRows()
-        guard !rows.isEmpty, !Prefs.dryRun("copy files", rows.map(\.path)) else { return }
+    @objc func copy(_ sender: Any?) { copyFiles(actionURLs()) }
+
+    private func copyFiles(_ urls: [URL]) {
+        guard !urls.isEmpty, !dry("copy files", urls) else { return }
         let pb = NSPasteboard.general
         pb.clearContents()
-        pb.writeObjects(rows.map { URL(fileURLWithPath: $0.path) as NSURL })
+        pb.writeObjects(urls.map { $0 as NSURL })
     }
 
-    @objc func moveToTrash(_ sender: Any?) {
-        let rows = actionRows()
-        guard !rows.isEmpty, !Prefs.dryRun("trash", rows.map(\.path)) else { return }
-        let alert = NSAlert()
-        let count = Format.count(rows.count)
-        alert.messageText = rows.count == 1
-            ? String(localized: "Move “\(rows[0].name)” to the Trash?", table: "Search")
-            : String(localized: "Move \(count) items to the Trash?", table: "Search")
-        alert.informativeText = String(localized: "You can put items back from the Trash in Finder.", table: "Search")
-        alert.addButton(withTitle: String(localized: "Move to Trash", table: "Search"))
-        alert.addButton(withTitle: String(localized: "Cancel", table: "Search"))
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-        FileActions.recycle(rows.map { URL(fileURLWithPath: $0.path) }) { [weak self] _, error in
-            if let error { NSApp.presentError(SiftText.error(error)) }
-            self?.runSearch()
-        }
+    /// ⌘⌫ / File › Move to Trash / the context menu: like the Finder, no dialog — the status line says what moved,
+    /// and ⌘Z or the Undo beside it puts it back (WindowTrash: the shared FileRow.trash and UndoNotice, Sift's receipts).
+    @objc func moveToTrash(_ sender: Any?) { trash(actionURLs()) }
+
+    private func trash(_ urls: [URL]) {
+        guard !urls.isEmpty, !dry("trash", urls) else { return }
+        moveToTrash(urls: urls)
+    }
+
+    /// The move itself (the lifecycle self-test calls it on its own mounted volume).
+    @discardableResult
+    func moveToTrash(urls: [URL]) -> WindowTrash { present(WindowTrash.move(urls)) }
+
+    /// `sift trash` moved files (AppActions): searched again, said here, and ⌘Z puts them back, as after ⌘⌫ here.
+    func didRecycle(_ items: [FileActions.TrashItem], error: Error?) {
+        present(WindowTrash.adopt(items, error: error))
+    }
+
+    /// Said for 8 s (30 s when something was not moved), with ⌘Z and Undo; then the index status comes back.
+    @discardableResult
+    private func present(_ batch: WindowTrash) -> WindowTrash {
+        runSearch()
+        batch.offer(on: undoNotice, lasts: batch.problem ? 30 : 8) { [weak self] result in self?.didPutBack(result) }
+        return batch
+    }
+
+    var undoButtonShownForTesting: Bool { undoNotice.canUndo && !undoBar.button.isHidden }
+    /// Clicks the status line's Undo as a person does (its own target and action); false when it is not shown.
+    @discardableResult
+    func pressUndoForTesting() -> Bool {
+        guard undoButtonShownForTesting else { return false }
+        return undoBar.button.sendAction(undoBar.button.action, to: undoBar.button.target)
+    }
+
+    private func didPutBack(_ result: FileActions.PutBackResult) {
+        runSearch()
+        let count = Format.count(result.restored.count)
+        var parts = [String(localized: "Put back: \(count)", table: "Search")]
+        parts += result.failed.map { "\($0.item.original.path) — \(SiftText.title($0.reason))" }
+        undoNotice.say(parts.joined(separator: " · "), problem: !result.failed.isEmpty, lasts: result.failed.isEmpty ? 8 : 30)
     }
 
     /// `sift trash` moved files (AppActions): the list is searched again, as after the window's own Move to Trash.
@@ -1069,11 +1153,15 @@ final class SearchWindowController: NSWindowController, NSWindowDelegate, NSSear
     }
 
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        // AppKit may consult the main window after the key window (for example, a sheet).
+        // A background selection must never enable a command on the application menu.
+        guard item.menu === table.menu || window === NSApp.keyWindow else { return false }
         switch item.action {
         case #selector(rescan(_:)): return engine.details()["paused"] as? Bool != true
         case #selector(openSelection(_:)), #selector(revealSelection(_:)), #selector(copyPaths(_:)),
              #selector(copyNames(_:)), #selector(moveToTrash(_:)), #selector(toggleQuickLook(_:)),
-             #selector(openWithSelection(_:)), #selector(showFileInfo(_:)), #selector(renameSelection(_:)):
+             #selector(openWithSelection(_:)), #selector(showFileInfo(_:)), #selector(renameSelection(_:)),
+             #selector(shareSelection(_:)):
             // Main-menu shortcuts act on files only while the list has focus, so
             // ⌘⌫, ⌘R, ⌘O… in the search field stay text edits or do nothing.
             if item.menu === table.menu { return table.clickedRow >= 0 }
@@ -1093,39 +1181,109 @@ final class SearchWindowController: NSWindowController, NSWindowDelegate, NSSear
 
     // MARK: Context menu
 
-    func menuNeedsUpdate(_ menu: NSMenu) {
-        menu.removeAllItems()
-        guard table.clickedRow >= 0 else { return }
-        populateContextMenu(menu)
+    /// The right-click menu is the shared file-row menu (FileRow.menu: Open, Quick Look, Show in Finder | Copy, Copy
+    /// Path | Move to Trash), and after it what Sift's rows also do (Open With…, Share…, Get Info, Rename…, Copy Name), each
+    /// with the key it has now. Every item acts on `urls()` as taken when the menu opens, through the same functions as
+    /// the File menu and the list's keys (history, verification dry runs, ⌘⌫ with no dialog and ⌘Z).
+    private func fileMenu(_ urls: @escaping () -> [URL]) -> NSMenu {
+        FileRow.menu(for: urls,
+                     preview: { [weak self] in self?.toggleQuickLook(nil) },
+                     trash: { [weak self] urls in self?.trash(urls) },
+                     extra: { [weak self] urls in self?.ownMenuItems(urls) ?? [] },
+                     effects: fileEffects)
     }
 
-    private func populateContextMenu(_ menu: NSMenu) {
-        // Same items and shortcut hints as Cardinal's context menu, plus Trash.
-        let entries: [(String, Selector, String, NSEvent.ModifierFlags)] = [
-            ("Open", #selector(openSelection(_:)), "o", .command),
-            ("Show in Finder", #selector(revealSelection(_:)), "r", .command),
-            (String(localized: "Open With…", table: "Search"),#selector(openWithSelection(_:)),"",[]),
-            (String(localized: "Get Info", table: "Search"),#selector(showFileInfo(_:)),"",[]),
-            (String(localized: "Rename…", table: "Search"),#selector(renameSelection(_:)),"",[]),
-            ("-", #selector(copy(_:)), "", []),
-            ("Copy Name", #selector(copyNames(_:)), "n", [.command, .control, .shift]),
-            ("Copy Path", #selector(copyPaths(_:)), "C", .command),
-            ("Copy", #selector(copy(_:)), "c", .command),
-            ("Quick Look", #selector(toggleQuickLook(_:)), " ", []),
-            ("-", #selector(copy(_:)), "", []),
-            ("Move to Trash", #selector(moveToTrash(_:)), String(UnicodeScalar(NSBackspaceCharacter)!), .command),
-        ]
-        for (title, action, key, mods) in entries {
-            if title == "-" { menu.addItem(.separator()); continue }
-            let item = NSMenuItem(title: SiftText.title(title), action: action, keyEquivalent: key)
-            item.keyEquivalentModifierMask = mods
-            if let binding = ShortcutAction.all.first(where:{$0.selector == NSStringFromSelector(action)}) {
-                if SiftShortcuts.shared.scope(binding.id) == "app",let combo = SiftShortcuts.shared.combo(binding) { item.keyEquivalent = combo.menuKey;item.keyEquivalentModifierMask = combo.modifiers }
-                else { item.keyEquivalent = "" }
-            }
-            item.target = self
-            menu.addItem(item)
+    private lazy var fileEffects = FileRow.Effects(
+        open: { [weak self] urls in self?.open(urls) },
+        reveal: { [weak self] urls in self?.reveal(urls) },
+        copy: { [weak self] urls in self?.copyFiles(urls) },
+        copyPaths: { [weak self] urls in self?.copyPathText(urls) })
+
+    /// Not about the file itself, so not in FileRow's part: the product's own items (FileRow.Action, `extra`).
+    private func ownMenuItems(_ urls: [URL]) -> [FileRow.Action?] {
+        [FileRow.Action("openWith", String(localized: "Open With…", table: "Search")) { [weak self] in self?.openWith(urls) },
+         FileRow.Action("share", String(localized: "Share…", table: "Search"), key: keyHint(#selector(shareSelection(_:)))) { [weak self] in
+             self?.share(urls)
+         },
+         FileRow.Action("info", String(localized: "Get Info", table: "Search"), key: keyHint(#selector(showFileInfo(_:)))) { [weak self] in
+             self?.info(urls)
+         },
+         FileRow.Action("rename", String(localized: "Rename…", table: "Search"), key: keyHint(#selector(renameSelection(_:))),
+                        enabled: urls.count == 1) { [weak self] in self?.rename(urls) },
+         nil,
+         FileRow.Action("copyName", SiftText.title("Copy Name"), key: keyHint(#selector(copyNames(_:)))) { [weak self] in
+             self?.copyNameText(urls)
+         }]
+    }
+
+    /// The key an action has now (the person's own binding or the default) as a menu prints it; none when it is
+    /// global or unset.
+    private func keyHint(_ action: Selector) -> String {
+        guard let binding = ShortcutAction.all.first(where: { $0.selector == NSStringFromSelector(action) }),
+              SiftShortcuts.shared.scope(binding.id) == "app", let combo = SiftShortcuts.shared.combo(binding) else { return "" }
+        return combo.display
+    }
+
+    /// The context menu as a right-click on `paths` builds it (verification runs cannot right-click): the same builder.
+    func contextMenuForTesting(_ paths: [String]) -> NSMenu {
+        let menu = fileMenu { paths.map { URL(fileURLWithPath: $0) } }
+        menu.delegate?.menuNeedsUpdate?(menu)
+        return menu
+    }
+
+    /// The right-click menu fed item by item (read-only run: each request is only noted, `requestsForTesting`).
+    func contextMenuChecksForTesting() -> [String: Bool] {
+        guard Prefs.readOnly, let first = rowsForTesting(limit: 2).first, let second = rowsForTesting(limit: 2).last,
+              first.path != second.path else { return ["search.contextMenu.fixture": false] }
+        var checks: [String: Bool] = [:]
+        let name = (first.path as NSString).lastPathComponent, other = (second.path as NSString).lastPathComponent
+        // Nothing under the pointer (no clicked row): the real table menu stays empty, so no menu opens.
+        if let menu = table.menu {
+            menu.delegate?.menuNeedsUpdate?(menu)
+            checks["search.contextMenu.emptyWithoutAClickedRow"] = menu.items.isEmpty && menu.delegate is FileRowMenuFiller
+        } else { checks["search.contextMenu.emptyWithoutAClickedRow"] = false }
+        let menu = contextMenuForTesting([first.path])
+        let ids = menu.items.map { $0.isSeparatorItem ? "-" : $0.identifier?.rawValue ?? $0.title }
+        checks["search.contextMenu.isTheFileRow"] = ids == ["fileRow.open", "fileRow.quickLook", "fileRow.reveal", "-", "fileRow.copy",
+            "fileRow.copyPath", "-", "fileRow.trash", "-", "fileRow.openWith", "fileRow.share", "fileRow.info", "fileRow.rename", "-",
+            "fileRow.copyName"]
+        func item(_ id: String, in menu: NSMenu) -> NSMenuItem? { menu.items.first { $0.identifier?.rawValue == id } }
+        func asked(_ request: String, _ id: String, in menu: NSMenu) -> Bool {
+            guard let item = item(id, in: menu), let action = item.action else { return false }
+            let before = requestsForTesting.count
+            return NSApp.sendAction(action, to: item.target, from: item) && requestsForTesting.count == before + 1
+                && requestsForTesting.last == request
         }
+        for (id, request) in [("fileRow.open", "open"), ("fileRow.reveal", "reveal"), ("fileRow.copy", "copy files"),
+                              ("fileRow.copyPath", "copy paths"), ("fileRow.trash", "trash"), ("fileRow.openWith", "open with"),
+                              ("fileRow.share", "share"),
+                              ("fileRow.info", "file info"), ("fileRow.rename", "rename"), ("fileRow.copyName", "copy names")] {
+            checks["search.contextMenu.\(id.dropFirst(8))ActsOnTheRow"] = asked("\(request) \(name)", id, in: menu)
+        }
+        // The keys shown are the ones these actions have now (Get Info ⌘I, Rename ⌥⌘R, Copy Name ⌃⇧⌘N, Share ⌃⇧⌘S by default).
+        func shows(_ id: String, _ selector: Selector) -> Bool {
+            guard let item = item(id, in: menu) else { return false }
+            let hint = FileRow.shortcut(keyHint(selector))
+            return item.keyEquivalent == hint.key && (hint.key.isEmpty || item.keyEquivalentModifierMask == hint.modifiers)
+        }
+        let looked = requestsForTesting.count
+        if let quickLook = item("fileRow.quickLook", in: menu), let action = quickLook.action {
+            _ = NSApp.sendAction(action, to: quickLook.target, from: quickLook)
+        }
+        checks["search.contextMenu.quickLookAsksForQuickLook"] = requestsForTesting.count == looked + 1
+            && requestsForTesting.last?.hasPrefix("quick look ") == true && !QuickPreview.shared.isVisible
+        checks["search.contextMenu.ownItemsShowTheirKeys"] = shows("fileRow.info", #selector(showFileInfo(_:)))
+            && shows("fileRow.rename", #selector(renameSelection(_:))) && shows("fileRow.copyName", #selector(copyNames(_:)))
+            && shows("fileRow.share", #selector(shareSelection(_:)))
+            && item("fileRow.info", in: menu)?.keyEquivalent == "i"
+        // Two rows: Rename is grey (one item at a time), the rest act on both.
+        let both = contextMenuForTesting([first.path, second.path])
+        both.update()
+        let before = requestsForTesting.count
+        checks["search.contextMenu.renameGreyForTwoRows"] = item("fileRow.rename", in: both)?.isEnabled == false
+            && item("fileRow.open", in: both)?.isEnabled == true && requestsForTesting.count == before
+        checks["search.contextMenu.openActsOnBothRows"] = asked("open \(name) \(other)", "fileRow.open", in: both)
+        return checks
     }
 
     // MARK: Quick Look
@@ -1156,10 +1314,9 @@ final class SearchWindowController: NSWindowController, NSWindowDelegate, NSSear
         return menu
     }
 
-    /// The real menu constructors, without starting a pop-up tracking session.
+    /// The real menu constructors, without starting a pop-up tracking session (the context menu on the first row).
     var interfaceMenusForTesting: [NSMenu] {
-        let context = NSMenu()
-        populateContextMenu(context)
+        let context = contextMenuForTesting(rowsForTesting(limit: 1).map(\.path))
         return [context, recentSearchesMenu(), savedSearchesMenu()]
     }
     @objc private func pickSaved(_ item:NSMenuItem) {
@@ -1172,10 +1329,19 @@ final class SearchWindowController: NSWindowController, NSWindowDelegate, NSSear
         Prefs.set(caseInsensitive,forKey:"caseInsensitive")
         setQuery(unifiedQuery(saved["query"] ?? "", folder: saved["folder"] ?? ""))
     }
-    @objc func showFileInfo(_ sender:Any?) {
-        let rows = actionRows();guard let row = rows.first,!Prefs.dryRun("file info",rows.map(\.path)) else { return }
+    /// ⌘I / File › Get Info (as in the Finder).
+    @objc func showFileInfo(_ sender:Any?) { info(actionURLs()) }
+
+    private func info(_ urls: [URL]) {
+        guard let url = urls.first, !dry("file info", [url]), let window else { return }
+        Self.presentInfo(path: url.path, in: window)
+    }
+
+    /// Get Info in the search window and in Window › Space…: one sheet, from `ProductFiles.info` (as `sift file info`).
+    static func presentInfo(path: String, in window: NSWindow) {
+        let name = (path as NSString).lastPathComponent
         do {
-            let info = try ProductFiles.info(row.path)
+            let info = try ProductFiles.info(path)
             let kind: String
             switch info["kind"] as? String {
             case FileAttributeType.typeRegular.rawValue: kind = String(localized: "File", table: "Search")
@@ -1189,77 +1355,77 @@ final class SearchWindowController: NSWindowController, NSWindowDelegate, NSSear
             let size = Format.count((info["size"] as? NSNumber)?.uint64Value ?? 0)
             let readable = info["readable"] as? Bool == true ? String(localized: "Yes", table: "Search") : String(localized: "No", table: "Search")
             let writable = info["writable"] as? Bool == true ? String(localized: "Yes", table: "Search") : String(localized: "No", table: "Search")
-            let alert = NSAlert();alert.messageText = row.name
+            let alert = NSAlert();alert.messageText = name
             alert.informativeText = (info["size"] as? NSNumber)?.uint64Value == 1
-                ? String(localized: "Path: \(row.path)\nType: \(kind)\nSize: \(size) byte\nReadable: \(readable) · Writable: \(writable)", table: "Search")
-                : String(localized: "Path: \(row.path)\nType: \(kind)\nSize: \(size) bytes\nReadable: \(readable) · Writable: \(writable)", table: "Search")
-            alert.beginSheetModal(for:window!,completionHandler:nil)
+                ? String(localized: "Path: \(path)\nType: \(kind)\nSize: \(size) byte\nReadable: \(readable) · Writable: \(writable)", table: "Search")
+                : String(localized: "Path: \(path)\nType: \(kind)\nSize: \(size) bytes\nReadable: \(readable) · Writable: \(writable)", table: "Search")
+            alert.beginSheetModal(for:window,completionHandler:nil)
         } catch { NSApp.presentError(SiftText.error(error)) }
     }
-    @objc func renameSelection(_ sender:Any?) {
-        let rows = actionRows();guard rows.count == 1,let row = rows.first,!Prefs.dryRun("rename",[row.path]) else { return }
+    @objc func renameSelection(_ sender:Any?) { rename(actionURLs()) }
+
+    private func rename(_ urls: [URL]) {
+        guard urls.count == 1, let url = urls.first, !dry("rename", [url]), let window else { return }
         let alert = NSAlert();alert.messageText = String(localized: "Rename", table: "Search");alert.informativeText = String(localized: "Rename this item in its current folder. Existing files will not be replaced.", table: "Search")
-        let name = NSTextField(frame:NSRect(x:0,y:0,width:330,height:24));name.stringValue = row.name;alert.accessoryView = name
+        let name = NSTextField(frame:NSRect(x:0,y:0,width:330,height:24));name.stringValue = url.lastPathComponent;alert.accessoryView = name
         alert.addButton(withTitle:String(localized: "Rename", table: "Search"));alert.addButton(withTitle:String(localized: "Cancel", table: "Search"))
-        alert.beginSheetModal(for:window!) { [weak self] result in guard result == .alertFirstButtonReturn else { return };do { _ = try ProductFiles.rename(row.path,to:name.stringValue);self?.runSearch() } catch { NSApp.presentError(SiftText.error(error)) } }
+        alert.beginSheetModal(for: window) { [weak self] result in
+            guard result == .alertFirstButtonReturn else { return }
+            do { try self?.renameFile(url, to: name.stringValue) }
+            catch { NSApp.presentError(SiftText.error(error)) }
+        }
     }
-    @objc func openWithSelection(_ sender:Any?) {
-        let rows = actionRows();guard !rows.isEmpty,!Prefs.dryRun("open with",rows.map(\.path)) else { return }
+
+    func renameFile(_ source: URL, to name: String) throws {
+        let identity = try ProductFiles.Identity(source)
+        let target = try ProductFiles.rename(source.path, to: name)
+        guard target.path != source.path else { return }
+        if let manager = window?.undoManager {
+            manager.registerUndo(withTarget: self) { controller in
+                do {
+                    guard try ProductFiles.Identity(target) == identity else {
+                        let message = String(localized: "A different item now occupies this path.", table: "Search")
+                        controller.undoNotice.say("\(target.path) — \(message)", problem: true, lasts: 30)
+                        return
+                    }
+                    try controller.renameFile(target, to: source.lastPathComponent)
+                } catch {
+                    controller.undoNotice.say("\(target.path) — \(SiftText.error(error).localizedDescription)", problem: true, lasts: 30)
+                }
+            }
+            manager.setActionName(String(localized: "Rename", table: "Search"))
+        }
+        runSearch()
+    }
+    @objc func openWithSelection(_ sender:Any?) { openWith(actionURLs()) }
+
+    private func openWith(_ urls: [URL]) {
+        guard !urls.isEmpty, !dry("open with", urls), let window else { return }
         let panel = NSOpenPanel();panel.title = String(localized: "Choose an App to Open With", table: "Search");panel.directoryURL = URL(fileURLWithPath:"/Applications");panel.canChooseFiles = true;panel.canChooseDirectories = false;panel.allowsMultipleSelection = false;panel.allowedContentTypes = [.applicationBundle]
-        panel.beginSheetModal(for:window!) { result in guard result == .OK,let application = panel.url else { return };NSWorkspace.shared.open(rows.map{URL(fileURLWithPath:$0.path)},withApplicationAt:application,configuration:NSWorkspace.OpenConfiguration()) { _,error in if let error { DispatchQueue.main.async { NSApp.presentError(SiftText.error(error)) } } } }
+        panel.beginSheetModal(for:window) { result in guard result == .OK,let application = panel.url else { return };NSWorkspace.shared.open(urls,withApplicationAt:application,configuration:NSWorkspace.OpenConfiguration()) { _,error in if let error { DispatchQueue.main.async { NSApp.presentError(SiftText.error(error)) } } } }
     }
     @objc func exportResults(_ sender:Any?) {
         guard let results = model.results,!Prefs.dryRun("export results",[]) else { return }
         ResultExporter.export(engine:engine,results:results,window:window!)
     }
 
+    /// Space / File › Quick Look: the system Quick Look panel through the shared QuickPreview module (Sources/Shared,
+    /// vendor-lifecycle.py --preview). The panel shows the selected rows (several can be paged inside the panel);
+    /// while it is open ↓ ↑ move the selection like Finder and the panel follows (`refresh()` on selection change).
+    /// Like Finder: right-click a row that is not selected › Quick Look shows that row (`actionRows`, as Open and
+    /// Copy do); otherwise the selection. The panel then follows the selection (clickedRow is back to -1 by then).
     @objc func toggleQuickLook(_ sender: Any?) {
-        if Prefs.dryRun("quick look", model.rowsNow(table.selectedRowIndexes).map(\.path)) { return }
-        let panel = QLPreviewPanel.shared()!
-        if panel.isVisible {
-            panel.orderOut(nil)
-        } else {
-            panel.makeKeyAndOrderFront(nil)
-        }
-    }
-
-    private var previewURLs: [URL] = []
-
-    private func refreshQuickLook() {
-        guard QLPreviewPanel.sharedPreviewPanelExists(), QLPreviewPanel.shared().isVisible else { return }
-        previewURLs = model.rowsNow(table.selectedRowIndexes).map { URL(fileURLWithPath: $0.path) }
-        QLPreviewPanel.shared().reloadData()
-    }
-
-    override func acceptsPreviewPanelControl(_ panel: QLPreviewPanel!) -> Bool { true }
-
-    override func beginPreviewPanelControl(_ panel: QLPreviewPanel!) {
-        previewURLs = model.rowsNow(table.selectedRowIndexes).map { URL(fileURLWithPath: $0.path) }
-        panel.dataSource = self
-        panel.delegate = self
-    }
-
-    override func endPreviewPanelControl(_ panel: QLPreviewPanel!) {
-        panel.dataSource = nil
-        panel.delegate = nil
-    }
-}
-
-extension SearchWindowController: QLPreviewPanelDataSource, QLPreviewPanelDelegate {
-    func numberOfPreviewItems(in panel: QLPreviewPanel!) -> Int { previewURLs.count }
-
-    func previewPanel(_ panel: QLPreviewPanel!, previewItemAt index: Int) -> QLPreviewItem! {
-        previewURLs[index] as NSURL
-    }
-
-    /// Arrow keys in the preview move the selection, like Finder.
-    func previewPanel(_ panel: QLPreviewPanel!, handle event: NSEvent!) -> Bool {
-        guard event.type == .keyDown else { return false }
-        switch event.keyCode {
-        case 125: moveSelection(by: 1); return true
-        case 126: moveSelection(by: -1); return true
-        default: return false
-        }
+        if dry("quick look", actionURLs()) { return }
+        QuickPreview.shared.toggle(in: window, items: { [weak self] in
+            guard let self else { return [] }
+            return self.actionRows().map { QuickPreview.Item(URL(fileURLWithPath: $0.path)) }
+        }, onKey: { [weak self] event in
+            switch event.keyCode {
+            case 125: self?.moveSelection(by: 1); return true
+            case 126: self?.moveSelection(by: -1); return true
+            default: return false
+            }
+        })
     }
 }
 

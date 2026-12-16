@@ -10,7 +10,7 @@ enum SiftText {
         "File":"menu.file", "Edit":"menu.edit", "Search":"menu.search", "Window":"menu.window",
         "Open":"menu.open", "Show in Finder":"menu.reveal", "Quick Look":"menu.preview", "Move to Trash":"menu.trash",
         "Undo":"menu.undo", "Redo":"menu.redo", "Cut":"menu.cut", "Copy":"menu.copy", "Paste":"menu.paste", "Select All":"menu.select.all",
-        "Copy Path":"menu.copy.path", "Copy Name":"menu.copy.name", "Find":"menu.find", "Focus Search Field":"menu.focus",
+        "Copy Path":"menu.copy.path", "Copy Name":"menu.copy.name", "Share…":"menu.share", "Find":"menu.find", "Focus Search Field":"menu.focus",
         "Recent Searches":"menu.history", "Limit to Folders":"menu.scope", "Match Case":"menu.case",
         "Sort by Name":"menu.sort.name", "Sort by Folder":"menu.sort.folder", "Sort by Size":"menu.sort.size",
         "Sort by Date Modified":"menu.sort.modified", "Sort by Date Created":"menu.sort.created", "Re-index Everything":"menu.reindex",

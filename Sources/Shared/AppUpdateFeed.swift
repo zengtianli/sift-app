@@ -37,7 +37,7 @@ enum AppUpdateFeed {
     /// 第一次打开时默认每天自动检查一次（共享默认是关）；本人或对方在设置里改过就不再动。只对登记了 HTTPS 源的 App 生效。
     static func seedDailyCheck(bundleID: String, bundle: Bundle = .main) {
         guard registeredURL(bundle: bundle) != nil,
-              AppUpdatePreferences.defaults(bundleID).object(forKey: "appUpdateOptions") == nil else { return }
+              AppUpdatePreferences.value("appUpdateOptions", bundleID) == nil else { return }
         var options = AppUpdateOptions(); options.automaticCheck = true; options.intervalHours = 24
         try? AppUpdatePreferences.save(options, bundleID)
     }

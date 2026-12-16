@@ -7,25 +7,28 @@
 //! unknown option is an error, `--help` never runs a command) and `config.json`
 //! is only read by the commands that need it.
 //!
-//! The functions of the 配置与更新… window (`config status|export|import|sync`,
+//! The functions of the 配置与更新… window (`config status|export|import|sync|language`,
 //! `update check|install`) belong to the app bundle: its preference domain, its version,
 //! its release channel. They are answered by the shared command layer inside the app
 //! executable (Sources/ProductLifecycle.swift); this CLI hands the words over and
 //! brings stdout, stderr and the exit code back unchanged (`lifecycle`).
 //!
-//! `trash`, `hotkey …` and `login-item …` are things only the app process can do (its
-//! permissions, its Carbon registration, its login item). They go over the socket as an
+//! `trash`, `hotkey …`, `login-item …` and `menu-bar …` are things only the app process can do
+//! (its permissions, its Carbon registration, its login item, its menu bar icon). They go over the socket as an
 //! `app` request and are done by the functions the window's menu and Settings buttons
-//! call (Sources/AppActions.swift).
+//! call (Sources/AppActions.swift). `diagnostics` and `feedback` fetch over the same request
+//! the documents Settings saves; the file you name is written here.
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use sift_core::{
+    commands::{self, Command, Reserved},
     config::{Config, ConfigEdit, socket_path_in},
+    dups::{self, FileScope},
     engine::{SortKey, rebuild_marker},
     ipc::{self, Hit, Request, SocketBlocked, TimedOut},
     offline::Offline,
-    service::bundle_info,
+    service::{bundle_info, has_full_disk_access},
 };
 use std::{
     path::PathBuf,
@@ -45,6 +48,7 @@ const BUNDLE_ID: &str = "cyou.tianli.sift";
 macro_rules! lifecycle_reads {
     () => {
         "  config status              「使用 iCloud 记住配置」开关、开关下面那句同步状态、当前可迁移的配置项、App 是否在运行（只读）
+  config language            「界面语言」：当前选择、可选值、运行中的 App 要不要重新打开才生效（只读）
   update check               检查更新：当前版本、此渠道最新版本、有没有新版、怎么升级（只读：不改配置、不安装、不记录检查结果；私有渠道读 iCloud Drive 里的发行记录，公开渠道联网读发行记录）"
     };
 }
@@ -53,70 +57,77 @@ macro_rules! lifecycle_writes {
         "  config export -o <file>        导出配置：与窗口「导出配置…」同一份文件；不改设置，只写你指定的那个文件（--force 覆盖；-o - 输出到标准输出，不写文件）
   config import <file> --yes     导入配置：先备份原配置再覆盖，与窗口「导入配置…」相同
   config sync on|off --yes       拨动「使用 iCloud 记住配置」（--dry-run 只看会不会变；用 sift config status 回读）
+  config language set system|zh-Hans|en --yes  改「界面语言」（跟随系统/简体中文/English）：与窗口同一处；App 重新打开后生效，命令不重开它（--dry-run 只看会不会变；用 sift config language 回读）
   update install --yes           升级到新版：与窗口「升级到新版…」同一条路——验证发行包与签名、替换当前 App，运行中的先退出、换好再重开；配置保留，替换失败回滚（--dry-run 只看会做什么；用 sift update check 回读）
   update options [--yes]     查看或保存自动检查/下载/安装、间隔、渠道、跳过与延后选项（--dry-run 只预演）"
     };
 }
 
-const HELP: &str = concat!("\
+/// `sift --help` is this heading, the USAGE block written from COMMANDS (`commands::usage`),
+/// then HELP_BODY and PRODUCT_HELP.
+const HELP_HEAD: &str = "\
 sift — instant file-name search (CLI for Sift.app, same live index as its window)
 
 USAGE:
-  sift search <query...> [options]   Search file and folder names (alias: s)
-  sift status [--json]               Index state, settings, permissions, app version
-  sift config [--json]               Settings: index root, skipped and included folders
-  sift config set <changes>          Change settings like Settings › Save & Re-index
-  sift history [--json]              The window's recent searches (⌘Y), newest first
-  sift history clear --yes           Clear them (the ⌘Y menu's Clear Recent Searches)
-  sift trash <path...> --yes         Move to Trash (⌘⌫) for the files or folders you name
-  sift hotkey [--json]               The global shortcut: stored, registered, in use or not
-  sift hotkey set <combo|cardinal>   Set it (cardinal = ⇧⌘Space, the Settings preset button)
-  sift hotkey clear                  Remove it (the Settings Clear button)
-  sift login-item [on|off]           Open Sift at login: show it, turn it on or off
-  sift rescan [--wait SECS]          Rebuild the index from disk (like ⇧⌘R)
-  sift flush                         Save unsaved index changes now
-  sift start [--wait SECS]           Start Sift in the background (no window, no focus)
-  sift quit [--wait SECS] [--force]  Quit Sift the way ⌘Q does (saves the index)
-  sift version [--json]              CLI and Sift.app version/build (also --version, -V)
-  sift help <command>                Options of one command (or: sift <command> --help)
+";
 
-The 配置与更新… window as commands, each as `sift <line>` (text, or one JSON object with
+const HELP_BODY: &str = concat!("\nThe 配置与更新… window as commands, each as `sift <line>` (text, or one JSON object with
 --json; the same settings and release channel as the window; `sift help update`):
  read (update check records local check history):
 ", lifecycle_reads!(), "
  write:
 ", lifecycle_writes!(), "
 
-READ COMMANDS (change nothing): search, status, config, history, hotkey, login-item,
-  version, help, config status, index status, shortcuts list, saved list, file info.
+READ COMMANDS (change nothing): search, dups, space, status, config, history, hotkey, login-item,
+  menu-bar, diagnostics and feedback (both without -o), version, manifest, help, config status,
+  config language, index status, shortcuts list, saved list, file info.
   update check only records local check history. `sift status --json` is the read-back after
   any index or settings write and after login-item on|off; `sift hotkey --json` after
-  hotkey set|clear; `sift config status --json` after config import / config sync;
+  hotkey set|clear; `sift menu-bar --json` after menu-bar on|off; `sift config status --json`
+  after config import / config sync; `sift config language --json` after config language set;
   `sift update check --json` after update install.
 WRITE COMMANDS: config set (settings; a real change re-indexes from scratch), rescan
   (rebuilds the index), flush (saves the index), start, quit, history clear, trash (moves
-  the files you name to the Trash), hotkey set, hotkey clear, login-item on|off, config
-  export (changes no setting, writes only the file you name), config import, config sync,
-  update install (replaces Sift.app with the channel's newer release), update options,
+  the files you name to the Trash), trash put-back (restores them), hotkey set, hotkey clear, login-item on|off, menu-bar
+  on|off, config export (changes no setting, writes only the file you name), config import,
+  config sync, config language set (shows when Sift reopens: `sift quit --wait 60`, `sift
+  start`), update install (replaces Sift.app with the channel's newer release), update options,
   index pause|resume|cancel|set, shortcuts set|clear, saved add|remove, file rename,
-  export (writes only the named destination or stdout).
+  export (writes only the named destination or stdout), diagnostics -o and feedback -o
+  (write only the file you name; nothing is sent anywhere).
 No command opens a window, takes focus, asks for a permission or sends keys.
 
 JSON: read commands print text, or one JSON object with --json. The index write commands
-(config set, rescan, flush, start, quit), history clear, trash, hotkey set|clear and
-login-item on|off always print one JSON line (--json is accepted).
+(config set, rescan, flush, start, quit), history clear, trash, trash put-back, hotkey set|clear,
+login-item on|off, menu-bar on|off, diagnostics -o and feedback -o always print one JSON line
+(--json is accepted).
   search      {ok, live, total, offset, search_ms, case_insensitive, rebuild_required,
                state, repairing, results:[{path, kind, size, mtime, ctime}], loosened?:actual_query}
               loosened is present only when a zero-result strict query found rows after expansion
+  dups        {ok, command, total, shown, groups:[{hash, size, paths:[{path, mtime, inode,
+               links, hard_links?:[path…]}]}], listed, candidates, hashed, bytes_read,
+               unreadable, skipped:{excluded, builtin, symlinks, cloud_only, below_min_size,
+               hard_links, needs_full_disk_access, changed, vanished, not_regular},
+               full_disk_access, min_size, elapsed_ms, live, state, rebuild_required, repairing};
+               it lists what is identical and never says what to remove (`sift trash` does)
+  space       {ok, command, root, path, kind, allocated, private, files, folders, mtime,
+               items:[{name, path, kind, allocated, private, files, …, items?, rest?}], rest,
+               skipped:{other_volumes, needs_full_disk_access, unreadable, cloud_only,
+               hard_links, vanished}, volume, full_disk_access, elapsed_ms}; private = what
+               deleting frees (APFS clones share blocks); `sift help space`
   status      {ok, running, live, state, files, events, walks, rebuild_required, repairing,
                repair_failed, history_losses, history_replays, pending_event_batches,
+               last_audit:{at, before, after} (the daily check walk: entries before and
+               after; null until one has run),
                root, ignore_paths, include_paths, full_disk_access, login_item, app, pid,
-               gui:{case_insensitive, show_folder_scope, hotkey}}; while Sift is not
+               gui:{case_insensitive, show_folder_scope, hotkey, menu_bar}}; while Sift is not
                running: {ok:true, running:false, exit:3, snapshot, root, …, gui}
-  config      {ok, root, ignore_paths, include_paths, support_dir, source}
+  config      {ok, root, ignore_paths, include_paths, dups_exclude, support_dir, source}
   history     {ok, total, items:[query…]}        history clear  {ok, command, cleared}
   trash       {ok, command, count, trashed:[{path, trash_path}]}; when some could not be
                moved: the failure object plus trashed:[…], failed:[{path, error}]
+  trash put-back {ok, command, count, restored:[{path, trash_path}]}; on partial failure,
+               also failed:[{trash_path, path?, error}], code put_back_failed and exit 1
   hotkey      {ok, command, running, hotkey:{stored, combo, display} | null, registered,
                in_use}; hotkey set and hotkey clear add changed. While Sift is not
                running, hotkey prints {ok:true, running:false, exit:3, hotkey (as stored),
@@ -124,7 +135,18 @@ login-item on|off always print one JSON line (--json is accepted).
   login-item  {ok, command, running, login_item (enabled | not_registered |
                requires_approval | not_found), enabled}; on|off add action and changed.
                While Sift is not running: {ok:true, running:false, exit:3, login_item:null}
+  menu-bar    {ok, command, running, menu_bar (true | false: the Settings switch), icon_shown};
+               on|off add action and changed. While Sift is not running: {ok:true,
+               running:false, exit:3, menu_bar (as stored), icon_shown:null}
+  diagnostics {ok, command, diagnostics:{…}}; with -o {ok, command, path, bytes}. The fields
+               are those of status without root, ignore_paths, include_paths, support_dir,
+               plus diagnostic_scope (what is left out, in words)
+  feedback    {ok, command, feedback:{description, diagnostics:{…}}}; with -o
+               {ok, command, path, bytes}
   version     {ok, cli, app:{version, build, identifier, path}}
+  manifest    {ok, command, name, title, version, manifest, commands:[{command, kind (read |
+               write), summary, features:[name…], usage?, aliases?}], settings:[],
+               features:[{name, command} | {name, human: why it takes a person}]}
   config set  {ok, changed, reindexing, saved, dry_run, config, walks_before}
   rescan      {ok, walks_before}        flush  {ok, written}
   start       {ok, started | already_running, pid, state}        quit  {ok, pid}
@@ -135,6 +157,12 @@ login-item on|off always print one JSON line (--json is accepted).
                   sync:{completed, status} (only while iCloud sync is on)}
   config sync    {ok, command, action, changed, sync_enabled, status, app_running,
                   check_with}; with --dry-run {…, dry_run, would_change, sync_enabled}
+  config language {ok, command, language (system | zh-Hans | en), choices:[{id, title}],
+                  opens_in (zh-Hans | en: shown after the next launch), app_running,
+                  app_shows (what a running Sift shows now, else null), needs_reopen
+                  (true | false | null when a running Sift did not say)}; set adds action,
+                  changed, previous, check_with; with --dry-run action, dry_run, to,
+                  would_change
   update check   {ok, command, current:{version, build}, source:{kind, channel},
                   latest:{version, build, …}, update_available, state (update_available |
                   up_to_date | ahead_of_channel), message, upgrade:{in_app, button, how,
@@ -145,16 +173,21 @@ login-item on|off always print one JSON line (--json is accepted).
                   with --dry-run {…, dry_run, would_install:{from, to}, installation,
                   will_quit_app, will_relaunch}
   failure     {\"ok\":false,\"error\":\"reason\",\"exit\":N} on stdout with --json (the reason is
-               also on stderr); the process exits with N. The 配置与更新 commands, trash,
-               hotkey and login-item add command and code: usage | confirmation_required
-               (import, sync, update install, trash without --yes) | file_exists (export
-               target exists, no --force) | not_found | import_rejected | export_failed |
-               sync_incomplete | check_incomplete | no_settings | manual_install |
+               also on stderr); the process exits with N. The 配置与更新 commands, dups,
+               trash, hotkey and login-item add command and code: usage | confirmation_required
+               (import, sync, language set, update install, trash without --yes) | file_exists
+               (export target exists, no --force) | not_found | import_rejected | export_failed |
+               language_not_saved | sync_incomplete | check_incomplete | no_settings | manual_install |
                needs_product_installer | upgrade_failed | app_busy | replace_failed |
-               cleanup_failed | trash_failed | in_use (hotkey set: previous binding retained
+               cleanup_failed | trash_failed | put_back_failed | in_use (hotkey set: previous binding retained
                when the replacement is refused) | invalid_shortcut | login_item_failed |
+               menu_bar_failed |
                unavailable (a --headless Sift) | app_outdated (the running Sift is older
-               than this sift) | failed | not_running | app_missing | app_failed | timeout
+               than this sift) | excluded | not_indexed (dups: a --dir it may not look into,
+               or that is not in the index) | failed | not_running | app_missing | app_failed | timeout
+               config language, menu-bar, diagnostics and feedback give error as an object
+               instead of text, next to the same command, code and exit:
+               {\"ok\":false,\"error\":{\"code\",\"message\"},…}
 Whether Sift runs: key on the exit code (3) or `running`, not on `ok` (`status`
 still reports the saved index with ok:true, running:false, exit:3).
 Socket permission/sandbox denial instead returns {ok:false, code:socket_blocked,
@@ -162,10 +195,11 @@ exit:2, error:reason}, with no running field; start does not relaunch. Retry the
 same command from a process allowed to reach the socket (outside that sandbox or guard).
 
 EXIT CODES:
-  0  ok / results found (update install with nothing newer: 0, installed false)
-  1  no results (search); for the 配置与更新 commands, trash, hotkey set and login-item:
-     the operation did not complete (code says why: not_found, import_rejected,
-     sync_incomplete, upgrade_failed, trash_failed, in_use, …)
+  0  ok / results found (update install with nothing newer: 0, installed false; dups
+     without any identical files: 0, total 0)
+  1  no results (search); for the 配置与更新 commands, trash, hotkey set, login-item,
+     menu-bar, diagnostics and feedback: the operation did not complete (code says why: not_found, import_rejected,
+     sync_incomplete, upgrade_failed, trash_failed, in_use, …); dups: app_outdated
   2  error: unknown command or option, bad value, invalid settings, refused action,
      a missing --yes or --force
   3  Sift.app is not running
@@ -173,13 +207,18 @@ EXIT CODES:
      update install in 720 s)
 
 WINDOW ONLY / 仅在窗口中 (a person at the window; no command on purpose):
-  Open (⌘O, ↩, double-click), Show in Finder (⌘R, ⌘↩), Quick Look (Space): they put a
-    file on screen for the person; `sift search` gives the paths
+  Open (⌘O, ↩, double-click), Open With…, Show in Finder (⌘R, ⌘↩), Quick Look (Space),
+    Share… (⌃⇧⌘S, the system share picker): they put a file on screen for the person;
+    `sift search` gives the paths
   Copy (⌘C, file objects on the clipboard) and dragging results into other apps
   Selecting rows (↑ ↓, click, multiple selection); commands take paths from `sift search`
   Find / Focus Search Field (⌘F, ⌘L, Tab) and the Edit menu's text editing in the fields
-  Search Window (⌘0), Esc, Close Window, Minimize, Hide Sift / Hide Others / Show All,
-    and showing or hiding the window with the global shortcut
+  Search Window (⌘0), Esc, Close Window, Minimize, Zoom, Hide Sift / Hide Others / Show All,
+    Open Sift in the menu bar icon's menu, and showing or hiding the window with the global
+    shortcut
+  The Help page (User Guide and Shortcuts): text to read in the window; `sift help search`
+    has the query syntax
+  Show Support Folder: it opens Finder; `sift status` support_dir is the path
   Resizing the window, column widths and order
   Settings… (⌘,) and 配置与更新… as windows (打开「配置与更新…」窗口); their values are
     `sift config`, `sift status`, `sift config status`
@@ -212,6 +251,7 @@ export -o 不覆盖已有文件，除非 --force；路径必须由用户显式�
 
 const TRASH_HELP: &str = "\
 sift trash <path...> --yes [--timeout SECS]
+sift trash put-back <trash_path...> --yes [--timeout SECS]
 
 Moves the named files or folders to the Trash, like File › Move to Trash (⌘⌫) on the
 selected results: the running Sift does it with the same call (NSWorkspace recycle), so
@@ -230,6 +270,11 @@ Prints {\"ok\":true,\"command\":\"trash\",\"count\":N,\"trashed\":[{\"path\",\"t
 the system could not move some of them, exit 1 with code trash_failed, the ones that did
 move in trashed and the rest in failed:[{path, error}]. Read back with `sift search`
 (the index follows within moments) or by looking at the path.
+
+Put-back takes the trash_path values from Sift's move. The running Sift checks its local
+record and the file's identity, then restores each to its original name without replacing
+anything already there. Missing records, missing files and occupied names are reported
+per item. Successful rows are in restored; remaining rows are in failed (exit 1).
 
 EXIT: 0 all moved, 1 not_found / trash_failed, 2 error or missing --yes, 3 app not
 running (`sift start`), 4 timeout";
@@ -284,6 +329,48 @@ An open Settings window follows. This setting stays on this Mac (not exported or
 EXIT: 0 ok, 1 login_item_failed (macOS refused; the reason is in error), 2 error
 (unavailable on a --headless Sift), 3 app not running, 4 timeout";
 
+const MENU_BAR_HELP: &str = "\
+sift menu-bar [--json]
+sift menu-bar on|off
+
+Settings › Show in Menu Bar. The running Sift stores the choice and puts its menu bar icon
+up or takes it down, exactly as the switch does, so on|off need the running app (exit 3
+otherwise; `sift start`). Without on|off it prints menu_bar, what the switch shows, and
+icon_shown, whether this Sift has the icon in the menu bar right now; while Sift is not
+running it prints the stored choice (exit 3). `sift status` reports it too (gui.menu_bar).
+
+on|off always print one JSON line: {ok, command, running, action, menu_bar, icon_shown,
+changed}. Asking for what it already is changes nothing (changed false). An open Settings
+window follows. Without the icon Sift keeps running: its window comes back with the global
+shortcut or by opening Sift.app again. This setting stays on this Mac (not exported or synced).
+
+EXIT: 0 ok, 1 menu_bar_failed (the choice could not be stored) / app_outdated, 2 usage /
+unavailable (a --headless Sift) / socket_blocked, 3 app not running, 4 timeout. A failure is
+{\"ok\":false,\"command\",\"code\",\"error\":{\"code\",\"message\"},\"exit\"} with --json.";
+
+const DIAGNOSTICS_HELP: &str = "\
+sift diagnostics [-o <file> [--force]] [--json]
+sift feedback --description <text> [-o <file> [--force]] [--json]
+
+`sift diagnostics` is Settings › Export Diagnostics…: what `sift status` reports without the
+search scope (root, ignore_paths, include_paths), the support folder and the search history,
+plus diagnostic_scope, which says in words what is left out. `sift feedback` is Help › Report
+an Issue…: {description, diagnostics}, your note and those same diagnostics. The running Sift
+makes both documents with the function its own save panels use, so they need the running app
+(exit 3 otherwise; `sift start`). Nothing is sent anywhere; sharing the file is up to you.
+
+Without -o the document is printed and nothing is written; with --json it comes as
+{ok, command, diagnostics} or {ok, command, feedback}.
+
+  -o <FILE>              Write it there, whole or not at all (a relative path counts from where
+                         the command was typed). Prints one JSON line {ok, command, path, bytes}
+      --force            Replace the file if it exists (otherwise exit 2, file_exists)
+      --description <T>  feedback: what you did, what you expected and what happened (required)
+
+EXIT: 0 ok, 1 export_failed (the file could not be written) / app_outdated / failed, 2 usage /
+file_exists / socket_blocked, 3 app not running, 4 timeout. A failure is {\"ok\":false,
+\"command\",\"code\",\"error\":{\"code\",\"message\"},\"exit\"} with --json; the reason is also on stderr.";
+
 const SEARCH_HELP: &str = "\
 sift search <query...> [options]        (alias: sift s)
 
@@ -322,6 +409,112 @@ wildcards, quotes and groups stay literal, and so do words under 3 letters (2 fo
 
 EXIT: 0 results, 1 no results, 2 error, 3 app not running (use --offline), 4 timeout";
 
+const DUPS_HELP: &str = "\
+sift dups [options]
+
+Files whose contents are identical, largest first. The running app's live index names the
+files; this command looks at their sizes and reads the ones that share a size: first the
+first and last 64 KiB, then, where those match too, the whole file (SHA-256). It writes
+nothing: no file, no cache, no access time, and reports facts only. It does not say which
+copy to remove; `sift trash <path...> --yes` moves the ones you name to the Trash.
+
+OPTIONS:
+      --dir <folder>      Only inside this folder (repeatable; default: the whole index).
+                          A symlink counts as the folder it leads to
+      --exclude <path>    Leave this folder or file out (repeatable), on top of dups_exclude;
+                          a symlink counts as what it leads to
+      --ext <ext[,ext]>   Only these extensions, e.g. --ext pdf,docx (repeatable, any case)
+      --min-size <size>   Smallest file, e.g. 500000, 64k, 1mb (units as in `size:`; default
+                          1 byte, so empty files are never listed)
+  -n, --limit <N>         Max groups printed (default 50, 0 = all); total counts all of them
+      --json              One object: ok, command, total, shown,
+                          groups[{hash, size, paths[{path, mtime, inode, links, hard_links?}]}],
+                          and the counts below
+      --timeout <SECS>    Give up after SECS (exit 4, no partial groups)
+
+Over a whole disk this reads a lot (minutes); --dir and --min-size make it quick. A run of
+more than five seconds reports its progress on stderr. Ctrl-C ends it; nothing is left.
+
+SYMLINKS: a --dir that is a symlink (or leads through one) is the real folder behind it, and
+that folder's files are listed under their real paths. The rules below then apply to the
+real folder: refused when it lies in dups_exclude, --exclude or an always skipped place (code
+excluded), an error when it is not in the index (code not_indexed), and a link that leads
+nowhere is a usage error. --exclude and dups_exclude leave out the real folder or file too.
+Symlinks met below a folder are never followed (skipped.symlinks).
+
+NEVER OPENED:
+  - dups_exclude, a list in the settings (`sift config`, `sift config set --dups-exclude-add`):
+    cut out while the index is read, so nothing below it is named, opened or hashed. --dir
+    inside it is refused (code excluded). The list stays on this Mac; names stay searchable.
+  - .git, node_modules, the inside of app bundles, Library/Caches and
+    Library/Containers/*/Data/tmp (skipped.builtin)
+  - symlinks and folders; files that are only in the cloud (skipped.cloud_only: this command
+    cannot start a download); what the index does not hold
+  - without Full Disk Access for the program it runs in (full_disk_access false): the folders
+    macOS asks about (Desktop, Documents, Downloads, iCloud Drive, other apps' data, other
+    volumes, photo libraries), counted in skipped.needs_full_disk_access. It never causes
+    that question; files it may not read are counted in unreadable.
+
+Hard links to one inode are one copy: links says how many names the inode has on the disk,
+hard_links lists the other ones found here. A file that changes while it is read is left
+out (skipped.changed). Files on one Mac that share disk blocks (clones) are still listed.
+
+When the index is incomplete (rebuild_required) or changes while it is listed, files can be
+missing from the answer; run it again.
+
+EXIT: 0 done (also with total 0), 1 app_outdated, 2 error (usage: a wrong argument, or a --dir
+that does not exist or is no folder; excluded; not_indexed), 3 app not running (`sift start`),
+4 timeout. These words are the code in the --json failure object, next to command.";
+
+const SPACE_HELP: &str = "\
+sift space [PATH] [options]
+
+How much each folder takes on the disk and how much deleting it would give back, largest
+first. PATH defaults to / (the Data volume: Users, Applications, Library, opt, private …;
+the read-only system volume is not walked). It reads folder entries only, never file
+contents, and does not use the index: folders the index skips (Library/Caches …) are
+measured too, and Sift.app need not run. It writes nothing and reports facts only.
+
+COLUMNS:
+  SIZE   allocated blocks. A file with several hard links is counted once.
+  FREES  APFS private size: the blocks no other file shares. A clone (cp -c, a Finder
+         duplicate, many build tools) shares its blocks with its twin, so deleting one of
+         the two frees nothing while the other stays. For a folder it is the sum of its
+         files; two clones of each other inside the same folder are both counted as
+         shared, so deleting the whole folder can free more than FREES, never less.
+         Volumes that do not report it (exFAT, network) show FREES = SIZE.
+  FILES  files below (hard links once).
+
+OPTIONS:
+      --depth <N>         Levels listed below PATH (default 1; the totals always cover
+                          everything below)
+  -n, --top <N>           Largest items per level (default 20, 0 = all); the others, and
+                          every item under 1 MiB, are summed in one (N smaller items) row
+      --json              One object (see below)
+      --timeout <SECS>    Give up after SECS (exit 4, no partial answer)
+
+It stays on PATH's volume (mount points inside are counted in skipped.other_volumes, not
+entered), never follows symlinks, cannot make the system download a cloud-only file, does
+not change access times, and runs below the person's work (QoS utility, at most 8 threads).
+Without Full Disk Access for the program it runs in, the folders macOS asks about
+(Desktop, Documents, Downloads, other apps' data …) are left alone and counted in
+skipped.needs_full_disk_access; their sizes are then missing. Folders it may not read
+(system folders without root) are counted in skipped.unreadable. A whole disk takes
+seconds to a few minutes; a run of more than five seconds reports progress on stderr.
+
+The Space window (Window › Space…) shows the same walk, one folder at a time.
+
+JSON: {ok, command, root, name, path, real_path?, kind, allocated, private, files, folders,
+mtime, items:[{name, path, real_path?, kind (folder | file), allocated, private, files,
+folders?, mtime, unreadable?, items?, rest?}], rest:{count, allocated, private, files},
+skipped:{other_volumes, needs_full_disk_access, unreadable, cloud_only, hard_links,
+vanished}, volume:{mount, format, total, available}, full_disk_access, keep, depth, top,
+elapsed_ms}. Sizes are bytes; path is how / shows it, real_path the folder on the Data
+volume when that differs.
+
+EXIT: 0 done, 2 error (usage; not_found, not_folder), 4 timeout. These words are the code
+in the --json failure object ({ok:false, command, code, error:{code, message}, exit}).";
+
 const STATUS_HELP: &str = "\
 sift status [--json]
 
@@ -329,7 +522,8 @@ Running app: index state (starting | loading | scanning | updating | ready |
 rebuild_required | stopped), entries, file events, completed full walks
 (walks, last_walk), rebuild/repair flags, snapshot writes, the live settings,
 Full Disk Access as Sift itself sees it, the login item, the app version/build,
-and the window's preferences (gui: match case default, legacy scope flag, global hotkey).
+and the window's preferences (gui: match case default, legacy scope flag, global hotkey,
+Show in Menu Bar).
 The legacy show_folder_scope flag is retained for configuration compatibility;
 the window always has one query field.
 
@@ -343,10 +537,12 @@ const CONFIG_HELP: &str = "\
 sift config [--json]
 sift config set <changes> [--dry-run] [--wait SECS]
 sift config status | export -o <file> | import <file> --yes | sync on|off --yes
+sift config language [set system|zh-Hans|en --yes]
                                    (the 配置与更新… window: `sift help update`)
 
 `sift config` prints what Settings shows: the index root, skipped folders
-(ignore_paths) and folders still indexed inside skipped ones (include_paths).
+(ignore_paths) and folders still indexed inside skipped ones (include_paths); and
+dups_exclude, what `sift dups` leaves alone (not in the window).
 
 `sift config set` changes them through the running app, exactly like Settings ›
 Save & Re-index. A real change re-indexes from scratch: every search, in the window
@@ -361,7 +557,9 @@ CHANGES (repeatable except --root; ~ allowed, relative paths are rejected):
   --ignore-remove <PATH>   Stop skipping a folder
   --include-add <PATH>     Still index a folder inside a skipped one
   --include-remove <PATH>  Remove such a folder
-  --defaults               Start from the default settings
+  --dups-exclude-add <PATH>     Never list, open or hash this in `sift dups` (no re-index)
+  --dups-exclude-remove <PATH>  Let `sift dups` look into it again (no re-index)
+  --defaults               Start from the default settings (keeps dups_exclude)
 OPTIONS:
   --dry-run                Show the normalized result without saving (works without the app)
   --wait <SECS>            After a change, wait until the new index is ready (exit 4 on timeout)
@@ -461,11 +659,30 @@ sift version [--json]        (also: sift --version, sift -V)
 
 Prints the CLI version and the version/build of the Sift.app it ships in.";
 
+const MANIFEST_HELP: &str = "\
+sift manifest [--json]
+
+Prints this command line as data: every command with its words, whether it reads or
+writes, its one-line summary and the window features it stands for, then the window
+features that have no command and why. It is written from the table the commands are
+dispatched from (COMMANDS in the source), so it cannot fall behind them. Reads only the
+app bundle's version; works whether or not Sift runs.
+
+  {ok, command, name, title, version, manifest (the format, 1), commands:[{command, kind
+   (read | write: some form of it changes something), summary, features:[name…], usage?,
+   aliases?}], settings:[], features:[{name, command} | {name, human: why it takes a
+   person at the window}]}
+
+`features` has one entry per thing the windows can do: the command that does it, or the
+reason there is none. Indented JSON, or one line with --json.";
+
 const LIFECYCLE_HELP: &str = concat!("\
 sift config status [--json]
 sift config export -o <file.json> [--force] [--json]
 sift config import <file.json> --yes [--json]
 sift config sync on|off --yes [--dry-run] [--json]
+sift config language [--json]
+sift config language set system|zh-Hans|en --yes [--dry-run] [--json]
 sift update check [--json]
 sift update install --yes [--dry-run] [--json]
 sift update options [--auto-check on|off] [--auto-download on|off] [--auto-install on|off]
@@ -491,7 +708,13 @@ does; the first iCloud sync takes over what another Mac saved). Like `config set
 need the running app (exit 3 otherwise; `sift start`): it re-indexes with the new
 settings, and a config.json changed behind its back would leave the saved index
 unreadable for --offline until a rebuild. `config sync off`, `config status`,
-`config export` and `update check` work whether or not Sift runs.
+`config export`, `config language …` and `update check` work whether or not Sift runs.
+
+`config language` is the App language row at the top of Settings: the choice kept for Sift
+alone (macOS applies it at the next launch), what Sift opens in with it, and whether a
+running Sift has to reopen first. `config language set … --yes` saves it through the row's
+own function and nothing else is written; an open Settings window follows. It never reopens
+Sift; the row's Reopen Now is `sift quit --wait 60` and `sift start`.
 
 `update check` reads Sift's release record over HTTPS: latest.json on the public GitHub
 Releases of zengtianli/sift-app (Info.plist AppUpdateFeedURL; `source` names it). A build
@@ -519,17 +742,22 @@ Output: Chinese text like the window, or with --json one JSON object on one line
   config import  {ok, command, imported, path, sync_enabled, app_running, sync:{completed, status}}
   config sync    {ok, command, action, changed, sync_enabled, status, app_running, check_with}
                  --dry-run: {…, dry_run, would_change, sync_enabled}, nothing is changed
+  config language {ok, command, language, choices:[{id, title}], opens_in, app_running,
+                 app_shows, needs_reopen}; set: action, changed, previous, check_with;
+                 set --dry-run: action, dry_run, to, would_change, nothing is changed
   update check   {ok, command, current, source, latest, update_available, state, message, upgrade}
   update install {ok, command, installed, state, message, current, latest, source, app_running};
                  installed: previous, backup (null), old_app_cleanup, relaunched;
                  --dry-run: dry_run, would_install:{from, to}, installation, will_quit_app, will_relaunch
   failure        {\"ok\":false,\"command\":…,\"code\":…,\"error\":\"reason\",\"exit\":N}; the reason
-                 is also on stderr
+                 is also on stderr. config language: error is {\"code\",\"message\"}, the
+                 other fields are the same
 
 EXIT and code:
   0  ok
   1  the operation did not complete: not_found (no such file) · import_rejected (the
-     import was refused, the settings are kept) · export_failed · sync_incomplete (the
+     import was refused, the settings are kept) · export_failed · language_not_saved (the
+     choice did not reach the disk and is as before) · sync_incomplete (the
      switch is on, the first sync did not finish) · check_incomplete (no release record
      was read) · no_settings · manual_install (this channel or install location cannot be
      replaced by a command; the package address is given) · needs_product_installer ·
@@ -538,8 +766,8 @@ EXIT and code:
      replaced; the old app is kept or was put back) · cleanup_failed (the new version is
      verified, the old bundle could not be cleared away and is kept) · failed ·
      app_missing / app_failed (Sift.app's executable could not be run or was killed)
-  2  usage (wrong arguments) · confirmation_required (import, sync, update install
-     without --yes) · file_exists (the export target exists; add --force)
+  2  usage (wrong arguments) · confirmation_required (import, sync, language set, update
+     install without --yes) · file_exists (the export target exists; add --force)
   3  not_running (config import, config sync on: start Sift first)
   4  timeout (no answer within 60 s, update install 720 s; read `sift config status` or
      `sift update check` before trying again)");
@@ -595,69 +823,271 @@ fn main() -> ExitCode {
     }
 }
 
+// ── the commands, declared once ─────────────────────────────────────────────
+
+/// Every command of `sift`. Which function a command line goes to, `sift help <command>`,
+/// the USAGE block of `sift --help` and `sift manifest --json` are all read from these rows
+/// (sift_core::commands), and the component's feature registration is generated from the
+/// manifest. A new command is its function and one row here; `features` names what it does
+/// in the windows, in the words the registration uses.
+///
+/// The functions get the command line after the row's words, as before the table existed
+/// (`history clear` and the 配置与更新 commands take all of it). The rows from `search` to
+/// `help` are in the order of the USAGE block; the rest are documented further down the
+/// top-level help (the 配置与更新 lines come from the shared layer, PRODUCT_HELP has the last
+/// group). READ COMMANDS and WRITE COMMANDS there are prose, because several commands read
+/// in one form and write in another; tests/cli.rs checks every row is named in the right one.
+const COMMANDS: &[Command] = &[
+    Command::read("search", "Search file and folder names (alias: s)", |a| search(&a[1..]))
+        .aliases(&["s"])
+        .usage("<query...> [options]")
+        .help(SEARCH_HELP)
+        .topics(&["s"])
+        .features(&[
+            "搜索文件名或路径（单一搜索框，键入即搜）",
+            "文件夹条件（统一查询语法、兼容旧常用搜索）",
+            "零结果时放宽文件夹查询（JSON loosened 返回实际查询，状态栏同步提示）",
+            "Match Case（搜索菜单、Aa 按钮）",
+            "Sort by Name / Folder / Size / Date Modified / Date Created（⌘1–⌘5、点列头）",
+            "结果列表（Name、Folder、Size、Modified、Created 列）",
+            "状态栏的结果数与耗时",
+            "Copy Path（⇧⌘C）",
+            "Copy Name（⌃⇧⌘N）",
+            "类型、修改时间、大小筛选",
+        ]),
+    // Only a command, the window has no such item: the live index gives the candidates, the
+    // command compares size, head and tail, then SHA-256 of the whole file; it writes nothing.
+    Command::read("dups", "Files with identical contents (reads them; writes nothing)", |a| dups(&a[1..]))
+        .usage("[--dir <folder>]...")
+        .help(DUPS_HELP)
+        .features(&["找内容完全相同的文件（只有命令）"]),
+    // The Space window runs the same walk (sift_core::space) through the C ABI.
+    Command::read("space", "How much each folder takes and frees if deleted (reads folders only)", |a| space(&a[1..]))
+        .usage("[PATH] [--depth N] [--top N]")
+        .help(SPACE_HELP)
+        .features(&["空间…（各文件夹占用多少、删了能腾多少，克隆与硬链接分开算）"]),
+    Command::read("status", "Index state, settings, permissions, app version", |a| status(&a[1..]))
+        .usage("[--json]")
+        .help(STATUS_HELP)
+        .features(&[
+            "状态栏的索引状态与文件数",
+            // EPERM/EACCES on the socket: exit 2, code socket_blocked; not taken for "not running".
+            "本地 socket 被出口闸或权限拒绝（socket_blocked；outside-guard 接续）",
+            "完全磁盘访问是否已授权（未授权时状态栏出现按钮）",
+            "全局快捷键当前值",
+            "Open Sift at login（当前是否勾选）",
+            "菜单栏图标菜单的状态行",
+        ]),
+    Command::read("config", "Settings: index root, skipped and included folders", |a| config(&a[1..]))
+        .usage("[--json]")
+        .help(CONFIG_HELP)
+        .features(&["Index root", "Skip these folders", "But still include (inside skipped folders)"]),
+    Command::write("config set", "Change settings like Settings › Save & Re-index", |a| config_set(&a[2..]))
+        .usage("<changes>")
+        .help(CONFIG_HELP)
+        .features(&["查重排除列表 dups_exclude（只有命令；本机设置，不随导出与 iCloud 迁移）", "Save & Re-index"]),
+    Command::read("history", "The window's recent searches (⌘Y), newest first", |a| history(&a[1..]))
+        .usage("[--json]")
+        .help(HISTORY_HELP)
+        .features(&["Recent Searches（⌘Y、历史按钮、搜索框里 ↑ ↓）"]),
+    Command::write("history clear", "Clear them (the ⌘Y menu's Clear Recent Searches)", history_clear)
+        .usage("--yes")
+        .help(HISTORY_HELP)
+        .features(&["Clear Recent Searches"]),
+    // trash, hotkey, login-item, menu-bar, diagnostics and feedback go over the socket to the
+    // running app, which does them with the functions its menus and Settings buttons call.
+    Command::write("trash", "Move to Trash (⌘⌫) for the files or folders you name", |a| trash(&a[1..]))
+        .usage("<path...> --yes")
+        .help(TRASH_HELP)
+        .features(&["Move to Trash（⌘⌫）"]),
+    Command::write("trash put-back", "Restore items Sift moved to the Trash to their original locations", |a| trash_put_back(&a[2..]))
+        .usage("<trash_path...> --yes")
+        .help(TRASH_HELP)
+        .features(&["Put Back（撤销移到废纸篓，⌘Z）"]),
+    Command::read("hotkey", "The global shortcut: stored, registered, in use or not", |a| hotkey(&a[1..]))
+        .usage("[--json]")
+        .help(HOTKEY_HELP)
+        .features(&["全局快捷键被占用提示（In use by another app）"]),
+    Command::write("hotkey set", "Set it (cardinal = ⇧⌘Space, the Settings preset button)", |a| hotkey_set(&a[2..]))
+        .usage("<combo|cardinal>")
+        .help(HOTKEY_HELP)
+        .features(&["Use ⇧⌘Space (as in Cardinal)"]),
+    Command::write("hotkey clear", "Remove it (the Settings Clear button)", |a| hotkey_clear(&a[2..]))
+        .usage("")
+        .help(HOTKEY_HELP)
+        .features(&["Clear（清除全局快捷键）"]),
+    Command::write("login-item", "Open Sift at login: show it, turn it on or off", |a| login_item(&a[1..]))
+        .usage("[on|off]")
+        .help(LOGIN_ITEM_HELP)
+        .topics(&["login-item on", "login-item off"])
+        .features(&["Open Sift at login（勾选与取消）"]),
+    Command::write("menu-bar", "Show in Menu Bar: show it, put the icon up or take it down", |a| menu_bar(&a[1..]))
+        .usage("[on|off]")
+        .help(MENU_BAR_HELP)
+        .topics(&["menu-bar on", "menu-bar off"])
+        .features(&["Show in Menu Bar（当前是否显示）", "Show in Menu Bar（打开与关闭，菜单栏图标随之出现或去掉）"]),
+    Command::read("diagnostics", "Export Diagnostics…: index state without scope or history", |a| diagnostics("diagnostics", &a[1..]))
+        .usage("[-o <file>]")
+        .help(DIAGNOSTICS_HELP)
+        .features(&["Export Diagnostics…（General 与 Help 页，导出脱敏诊断 JSON）"]),
+    Command::read("feedback", "Report an Issue…: your note and the diagnostics; not sent", |a| diagnostics("feedback", &a[1..]))
+        .usage("--description <text> [-o <file>]")
+        .help(DIAGNOSTICS_HELP)
+        .features(&["Report an Issue…（问题描述连同脱敏诊断存成文件，不发送）"]),
+    Command::write("rescan", "Rebuild the index from disk (like ⇧⌘R)", |a| rescan(&a[1..]))
+        .usage("[--wait SECS]")
+        .help(RESCAN_HELP)
+        .features(&["Re-index Everything（⇧⌘R）"]),
+    Command::write("flush", "Save unsaved index changes now", |a| flush(&a[1..])).usage("").help(FLUSH_HELP),
+    Command::write("start", "Start Sift in the background (no window, no focus)", |a| start(&a[1..]))
+        .usage("[--wait SECS]")
+        .help(START_HELP)
+        .features(&["界面语言改后「立即重新打开」（sift quit --wait 60 退出后由它重开）"]),
+    Command::write("quit", "Quit Sift the way ⌘Q does (saves the index)", |a| quit(&a[1..]))
+        .usage("[--wait SECS] [--force]")
+        .help(QUIT_HELP)
+        .features(&["Quit Sift（⌘Q）", "菜单栏图标菜单的 Quit Sift"]),
+    Command::read("version", "CLI and Sift.app version/build (also --version, -V)", |a| version(&a[1..]))
+        .aliases(&["-V", "--version"])
+        .usage("[--json]")
+        .help(VERSION_HELP)
+        .features(&["About Sift（版本与构建号）"]),
+    Command::read("manifest", "Commands, read or write, and window features as JSON", |a| manifest(&a[1..]))
+        .usage("[--json]")
+        .help(MANIFEST_HELP),
+    // No help text of its own: `sift help help` is an unknown topic, as it always was.
+    Command::read("help", "Options of one command (or: sift <command> --help)", help)
+        .aliases(&["-h", "--help"])
+        .usage("<command>")
+        .features(&["帮助页的查询语法（Search Syntax）"]),
+    // The 配置与更新… window (the shared lifecycle window): the shared command layer inside
+    // the app executable does these, `lifecycle` hands the whole command line over. The
+    // language row at the top of Settings belongs to the same layer.
+    Command::read("config status", "The iCloud sync switch, the sentence under it, the settings that travel", lifecycle)
+        .help(LIFECYCLE_HELP)
+        .features(&["iCloud 同步状态那句话（开关下方）"]),
+    Command::read("config language", "App language: the choice, the choices, whether Sift has to reopen", lifecycle)
+        .help(LIFECYCLE_HELP)
+        .features(&["界面语言（当前选择、可选值、要不要重新打开）"]),
+    Command::write("config language set", "Choose the app language (system, zh-Hans, en)", lifecycle)
+        .help(LIFECYCLE_HELP)
+        .features(&["选择界面语言（跟随系统 / 简体中文 / English）"]),
+    Command::write("config export", "Export the settings to the file you name", lifecycle).help(LIFECYCLE_HELP).features(&["导出配置…"]),
+    Command::write("config import", "Import settings from a file (the old ones are backed up)", lifecycle)
+        .help(LIFECYCLE_HELP)
+        .features(&["导入配置…"]),
+    Command::write("config sync", "Turn remembering the settings in iCloud on or off", lifecycle)
+        .help(LIFECYCLE_HELP)
+        .features(&["使用 iCloud 记住配置"]),
+    // Anything else after `update` also goes to the shared layer, which says what is wrong with it.
+    Command::write("update", "The update commands of the 配置与更新… window: check, install, options", lifecycle).help(LIFECYCLE_HELP),
+    Command::read("update check", "Look for a newer release: versions, release notes, how to upgrade", lifecycle)
+        .help(LIFECYCLE_HELP)
+        .features(&["检查更新（菜单的「检查更新…」与窗口按钮）", "更新内容…（发行说明与发布时间，latest.notes、latest.published_at）"]),
+    Command::write("update install", "Upgrade to the newer release, like the window's button", lifecycle)
+        .help(LIFECYCLE_HELP)
+        .features(&["升级到新版…"]),
+    Command::write("update options", "Automatic check, download and install, interval, channel, skip, remind", lifecycle)
+        .help(LIFECYCLE_HELP)
+        .features(&["自动检查、下载、安装、间隔、渠道、跳过和延后"]),
+    // Run-time control, shortcuts, saved searches, one file, exporting results (PRODUCT_HELP).
+    Command::write("index", "Indexing: status, pause, resume, cancel, automatic repair and save", |a| index_control(&a[1..]))
+        .help(PRODUCT_HELP)
+        .features(&["暂停、恢复、取消遍历与自动修复/保存开关", "菜单栏图标菜单的 Pause Indexing / Resume Indexing"]),
+    Command::write("shortcuts", "Action shortcuts: list, set, clear, restore the defaults", |a| product_action("shortcuts", &a[1..]))
+        .help(PRODUCT_HELP)
+        .features(&["各操作快捷键、作用范围、清除与恢复默认"]),
+    Command::write("saved", "Saved searches: list, add, remove", |a| product_action("saved", &a[1..]))
+        .help(PRODUCT_HELP)
+        .features(&["常用搜索与搜索历史管理"]),
+    Command::write("file", "One file: info, rename (with --yes)", |a| product_action("file", &a[1..]))
+        .help(PRODUCT_HELP)
+        .features(&["文件信息与确认重命名"]),
+    Command::write("export", "Write a query's results as JSON, CSV or a list of paths", |a| export_results(&a[1..]))
+        .help(PRODUCT_HELP)
+        .features(&["导出当前结果为 JSON、CSV 或路径清单"]),
+];
+
+/// What the windows can do that has no command on purpose, and why: each one is in the
+/// WINDOW ONLY section of `sift --help`. Nothing is missing (no command still to be written).
+const WINDOW_ONLY: &[Reserved] = &[
+    // The search window.
+    Reserved::human("Grant Full Disk Access…（状态栏按钮，打开系统设置）", "系统设置里的授权只能真人做；是否已授权看 sift status 的 full_disk_access"),
+    Reserved::human("选中结果行（↑ ↓、点击、多选）", "只在窗口里有意义；命令直接用 sift search 给出的路径"),
+    Reserved::human("Open（⌘O、↩、双击，用默认应用打开）", "把文件交给默认应用显示给本人，只在屏幕上有意义；路径由 sift search 给出"),
+    Reserved::human("Show in Finder（⌘R、⌘↩）", "在访达中显示，只在窗口里有意义；路径由 sift search 给出"),
+    Reserved::human("Quick Look（空格）", "预览面板只在窗口里有意义"),
+    Reserved::human("Copy（⌘C，把文件对象放进剪贴板）", "剪贴板里的文件对象只在本人随后粘贴时有意义，命令不动本人的剪贴板"),
+    Reserved::human("把结果拖到其他 App", "拖放要真人做"),
+    Reserved::human("Find / Focus Search Field（⌘F、⌘L、Tab）", "窗口内的输入焦点，只在窗口里有意义"),
+    Reserved::human("Edit 菜单的 Undo、Redo、Cut、Paste、Select All（搜索框里编辑文字）", "窗口里的文字编辑；命令直接带查询词"),
+    Reserved::human("Search Window（⌘0）、Esc 隐藏、Close Window、Minimize、全局快捷键呼出与隐藏", "显示与收起窗口，只在窗口里有意义；sift start 后台启动不出窗口"),
+    Reserved::human("Hide Sift / Hide Others / Show All", "系统的隐藏与显示，只在窗口里有意义"),
+    Reserved::human("调整窗口大小、列宽与列顺序", "窗口布局，只在窗口里有意义"),
+    Reserved::human("用其他应用打开", "选择应用后打开文件仅在屏幕上有意义；命令返回可交给系统应用的路径"),
+    Reserved::human("Share…（⌃⇧⌘S，系统共享面板：隔空投送、邮件、微信…）", "在面板里选共享方式、收件人要真人做；路径由 sift search 给出"),
+    Reserved::human("Zoom（窗口缩放）", "窗口布局，只在窗口里有意义"),
+    // The Settings window and its Help page.
+    Reserved::human("Settings…（⌘,，打开设置窗）", "打开窗口本身只在窗口里有意义；里面的值用 sift config、sift status 读，sift config set 改"),
+    Reserved::human("Show/hide Sift from any app（点按钮后录制全局快捷键）", "要真人按键"),
+    Reserved::human("Full Disk Access…（设置窗按钮，打开系统设置）", "系统设置里的授权只能真人做；是否已授权看 sift status 的 full_disk_access"),
+    Reserved::human("打开帮助页（User Guide and Shortcuts）与页上其余说明文字", "打开帮助页、读说明，只在窗口里有意义；各命令的说明在 sift help"),
+    Reserved::human("Show Support Folder（在访达中显示支持目录）", "在访达中显示，只在窗口里有意义；路径是 sift status 的 support_dir"),
+    // The 配置与更新… window and the menu bar icon's menu.
+    Reserved::human("配置与更新…（打开窗口，标题行显示版本）", "打开窗口本身只在窗口里有意义；版本见 sift version"),
+    Reserved::human("菜单栏图标菜单的 Open Sift", "把窗口显示给本人，只在窗口里有意义；sift start 后台启动不出窗口"),
+    Reserved::human("菜单栏图标菜单的 Settings…", "打开窗口本身只在窗口里有意义；里面的值用 sift config、sift status 读"),
+];
+
 fn run(args: &[String]) -> Result<u8> {
-    let Some((cmd, rest)) = args.split_first() else {
+    if args.is_empty() {
         return show_help(None);
-    };
-    match cmd.as_str() {
-        "-h" | "--help" => show_help(None),
-        // `sift help config set` works unquoted, like `sift config set --help`.
-        "help" => match rest {
-            [] => show_help(None),
-            words => show_help(Some(&words.join(" "))),
-        },
-        "-V" | "--version" | "version" => version(rest),
-        "search" | "s" => search(rest),
-        "status" => status(rest),
-        "index" => index_control(rest),
-        "shortcuts" | "saved" | "file" => product_action(cmd, rest),
-        "export" => export_results(rest),
-        "history" => match rest.first().map(String::as_str) {
-            Some("clear") => history_clear(args),
-            _ => history(rest),
-        },
-        "config" => match rest.first().map(String::as_str) {
-            Some("set") => config_set(&rest[1..]),
-            Some("status" | "export" | "import" | "sync") => lifecycle(args),
-            _ => config(rest),
-        },
-        "update" => lifecycle(args),
-        "trash" => trash(rest),
-        "hotkey" => match rest.first().map(String::as_str) {
-            Some("set") => hotkey_set(&rest[1..]),
-            Some("clear") => hotkey_clear(&rest[1..]),
-            _ => hotkey(rest),
-        },
-        "login-item" => login_item(rest),
-        "rescan" => rescan(rest),
-        "flush" => flush(rest),
-        "start" => start(rest),
-        "quit" => quit(rest),
-        other => bail!("unknown command {other:?} (see `sift --help`)"),
+    }
+    match commands::find(COMMANDS, args) {
+        Some(command) => (command.run)(args),
+        None => bail!("unknown command {:?} (see `sift --help`)", args[0]),
+    }
+}
+
+/// `sift help config set` works unquoted, like `sift config set --help`; `-h` and `--help`
+/// print the top-level help whatever follows them.
+fn help(args: &[String]) -> Result<u8> {
+    match args {
+        [first, topic @ ..] if first == "help" && !topic.is_empty() => show_help(Some(&topic.join(" "))),
+        _ => show_help(None),
     }
 }
 
 fn show_help(topic: Option<&str>) -> Result<u8> {
-    if topic.is_none() { println!("{HELP}\n{PRODUCT_HELP}"); return Ok(0); }
-    let text = match topic {
-        None => HELP,
-        Some("search" | "s") => SEARCH_HELP,
-        Some("status") => STATUS_HELP,
-        Some("index" | "shortcuts" | "saved" | "file" | "export") => PRODUCT_HELP,
-        Some("config" | "config set") => CONFIG_HELP,
-        Some("rescan") => RESCAN_HELP,
-        Some("flush") => FLUSH_HELP,
-        Some("start") => START_HELP,
-        Some("quit") => QUIT_HELP,
-        Some("history" | "history clear") => HISTORY_HELP,
-        Some("version") => VERSION_HELP,
-        Some("trash") => TRASH_HELP,
-        Some("hotkey" | "hotkey set" | "hotkey clear") => HOTKEY_HELP,
-        Some("login-item" | "login-item on" | "login-item off") => LOGIN_ITEM_HELP,
-        Some("update" | "update check" | "update install" | "update options" | "config status" | "config export" | "config import" | "config sync") => LIFECYCLE_HELP,
-        Some(other) => bail!("no help for {other:?} (see `sift --help`)"),
+    let Some(topic) = topic else {
+        println!("{HELP_HEAD}{}{HELP_BODY}\n{PRODUCT_HELP}", commands::usage(COMMANDS, "sift"));
+        return Ok(0);
     };
-    println!("{text}");
+    match commands::help(COMMANDS, topic) {
+        Some(text) => println!("{text}"),
+        None => bail!("no help for {topic:?} (see `sift --help`)"),
+    }
+    Ok(0)
+}
+
+/// `sift manifest`: the table above as data (see MANIFEST_HELP).
+fn manifest(args: &[String]) -> Result<u8> {
+    let Some(p) = parse("manifest", args, &["--json"], &[], false)? else {
+        return show_help(Some("manifest"));
+    };
+    let app = std::env::current_exe().ok().and_then(|exe| bundle_info(&exe));
+    let version = match app.as_ref().map(|app| (app.version.as_deref(), app.build.as_deref())) {
+        Some((Some(version), Some(build))) => format!("{version} ({build})"),
+        _ => env!("CARGO_PKG_VERSION").to_owned(),
+    };
+    let mut out = commands::manifest(COMMANDS, WINDOW_ONLY, "sift", "Sift", &version);
+    out["ok"] = json!(true);
+    out["command"] = json!("manifest");
+    if p.has("--json") {
+        print_line(&out)?;
+    } else {
+        println!("{}", serde_json::to_string_pretty(&out)?);
+    }
     Ok(0)
 }
 
@@ -968,6 +1398,24 @@ fn product_action(verb: &str, args: &[String]) -> Result<u8> {
     }
 }
 
+/// Writes a file the caller named, whole or not at all: built next to it, then renamed over it
+/// (`force`) or linked in, which fails when something is already there.
+fn write_named_file(destination: &std::path::Path, bytes: &[u8], force: bool) -> std::io::Result<()> {
+    use std::io::Write;
+    let parent = destination.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let temporary = parent.join(format!(".sift-export-{}-{nanos}", std::process::id()));
+    let result = (|| {
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temporary)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        if force { std::fs::rename(&temporary, destination) } else { std::fs::hard_link(&temporary, destination) }
+    })();
+    let _ = std::fs::remove_file(&temporary);
+    result
+}
+
 fn export_results(args: &[String]) -> Result<u8> {
     let Some(p) = parse("export", args, &["--json", "--force", "--offline", "--desc", "-i"], &["-o", "--format", "--limit", "--dir", "--sort"], true)? else { return show_help(Some("export")); };
     let format = p.value("--format").unwrap_or("json");
@@ -996,20 +1444,414 @@ fn export_results(args: &[String]) -> Result<u8> {
         _ => serde_json::to_string_pretty(&v)? + "\n",
     };
     if let Some(path) = p.value("-o") {
-        use std::io::Write;
-        let destination = std::path::Path::new(path);
-        let parent = destination.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
-        let temporary = parent.join(format!(".sift-export-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()));
-        let result = (|| -> Result<()> {
-            let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temporary)?;
-            file.write_all(text.as_bytes())?;file.sync_all()?;drop(file);
-            if p.has("--force") { std::fs::rename(&temporary,destination)?; }
-            else { std::fs::hard_link(&temporary,destination).context("export destination exists or cannot be created; use --force only to replace it")?; }
-            Ok(())
-        })();
-        let _ = std::fs::remove_file(&temporary);result?;
+        let written = write_named_file(std::path::Path::new(path), text.as_bytes(), p.has("--force"));
+        if p.has("--force") { written?; }
+        else { written.context("export destination exists or cannot be created; use --force only to replace it")?; }
         print_line(&json!({"ok":true,"path":path,"format":format,"exported":rows.len(),"total":v["total"]}))?;
     } else { print!("{text}"); }
+    Ok(0)
+}
+
+// ── dups ────────────────────────────────────────────────────────────────────
+
+/// A size in bytes, with the units of the query's `size:` filter (1k = 1024).
+fn parse_size(text: &str) -> Result<u64> {
+    let text = text.trim();
+    let split = text.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(text.len());
+    let (number, unit) = text.split_at(split);
+    let power = match unit.trim().to_ascii_lowercase().as_str() {
+        "" | "b" => 0,
+        "k" | "kb" | "kib" => 1,
+        "m" | "mb" | "mib" => 2,
+        "g" | "gb" | "gib" => 3,
+        "t" | "tb" | "tib" => 4,
+        _ => bail!("unknown size unit in {text:?} (b, k, m, g, t)"),
+    };
+    let number: f64 = number.parse().with_context(|| format!("--min-size expects a size such as 500000, 64k or 1mb, got {text:?}"))?;
+    let bytes = number * 1024f64.powi(power);
+    if !(bytes.is_finite() && bytes >= 1.0 && bytes < (1u64 << 60) as f64) {
+        bail!("--min-size must be at least 1 byte (empty files are never listed)");
+    }
+    Ok(bytes as u64)
+}
+
+/// A folder or file named on the command line, absolute; `~/` also when the shell left it.
+fn named_path(word: &str) -> Result<PathBuf> {
+    if word.is_empty() {
+        bail!("got an empty path");
+    }
+    match (word.strip_prefix("~/"), std::env::var_os("HOME")) {
+        (Some(rest), Some(home)) => Ok(PathBuf::from(home).join(rest)),
+        _ => typed_path(word),
+    }
+}
+
+/// What `sift dups` was asked for.
+struct DupsArgs {
+    scope: FileScope,
+    min_size: u64,
+    max_groups: usize,
+    limit: Option<Duration>,
+    exclude_not_found: Vec<PathBuf>,
+}
+
+/// `None`: help was asked for. Every error here is one of usage.
+fn dups_args(args: &[String]) -> Result<Option<DupsArgs>> {
+    let Some(p) = parse("dups", args, &["--json"], &["--dir", "--exclude", "--ext", "--min-size", "-n", "--limit", "--timeout"], false)? else {
+        return Ok(None);
+    };
+    let limit = p.secs("--timeout")?;
+    let mut scope = FileScope::default();
+    let (mut min_size, mut max_groups) = (1u64, 50usize);
+    let mut exclude_not_found: Vec<PathBuf> = Vec::new();
+    for (name, value) in &p.opts {
+        let value = value.as_deref().unwrap_or_default();
+        match name.as_str() {
+            "--dir" => {
+                let dir = named_path(value)?;
+                match std::fs::metadata(&dir) {
+                    Ok(meta) if !meta.is_dir() => bail!("--dir {} is not a folder", dir.display()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!("--dir {} does not exist", dir.display()),
+                    _ => scope.dirs.push(dir),
+                }
+            }
+            "--exclude" => {
+                let path = named_path(value)?;
+                // A link that leads nowhere leaves nothing out either.
+                if matches!(std::fs::metadata(&path), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+                    eprintln!("sift: note: --exclude {} does not exist", path.display());
+                    exclude_not_found.push(path.clone());
+                }
+                scope.exclude.push(path);
+            }
+            "--ext" => {
+                for ext in value.split(',') {
+                    let ext = ext.trim().trim_start_matches('.');
+                    if ext.is_empty() || ext.contains(['/', '.', '*']) {
+                        bail!("--ext expects extensions such as pdf,docx, got {value:?}");
+                    }
+                    scope.ext.push(ext.to_owned());
+                }
+            }
+            "--min-size" => min_size = parse_size(value)?,
+            "-n" | "--limit" => {
+                max_groups = value.parse().with_context(|| format!("{name} expects a number, got {value:?}"))?;
+                if max_groups == 0 {
+                    max_groups = usize::MAX;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(Some(DupsArgs { scope, min_size, max_groups, limit, exclude_not_found }))
+}
+
+fn dups(args: &[String]) -> Result<u8> {
+    let started = Instant::now();
+    let as_json = args.iter().take_while(|a| *a != "--").any(|a| a == "--json");
+    let DupsArgs { scope, min_size, max_groups, limit, exclude_not_found } = match dups_args(args) {
+        Ok(Some(asked)) => asked,
+        Ok(None) => return show_help(Some("dups")),
+        Err(e) => return action_failure("dups", as_json, ERROR, "usage", &format!("{e:#}"), json!({})),
+    };
+    dups::quiet_io()?;
+    let full_disk_access = has_full_disk_access();
+    let progress = std::sync::Arc::new(dups::Progress::default());
+    let options = dups::Options {
+        min_size,
+        deadline: limit.map(|limit| started + limit),
+        full_disk_access,
+    };
+    let mut scan = dups::Scan::new(options, &progress)?;
+    report_progress(std::sync::Arc::downgrade(&progress));
+
+    let timed_out = |progress: &dups::Progress| {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (listed, bytes) = (progress.listed.load(Relaxed), progress.bytes_read.load(Relaxed));
+        let message = format!(
+            "not done within {:.1} s ({listed} files listed, {bytes} bytes read); allow more time or narrow it with --dir or --min-size",
+            limit.unwrap_or_default().as_secs_f64()
+        );
+        action_failure("dups", as_json, TIMEOUT, "timeout", &message, json!({"listed": listed, "bytes_read": bytes}))
+    };
+    let req = Request { op: "files".into(), files: Some(scope), ..Default::default() };
+    let reply = ipc::request_lines(&socket_path_in(&support_dir()), &req, limit, |line| {
+        let paths: Vec<String> = serde_json::from_value(line["paths"].clone()).context("bad response from Sift")?;
+        scan.add(&paths);
+        Ok(())
+    });
+    let end = match reply {
+        Ok(Some(end)) => end,
+        Ok(None) => {
+            return action_failure("dups", as_json, NOT_RUNNING, "not_running",
+                "Sift.app is not running; start it first (`sift start`): the live index names the files", json!({}));
+        }
+        Err(e) if e.downcast_ref::<TimedOut>().is_some() => return timed_out(&progress),
+        Err(e) => return Err(e),
+    };
+    if end["ok"] != json!(true) {
+        let message = end["error"].as_str().unwrap_or("Sift reported a failure").to_owned();
+        if message.starts_with("unknown op") {
+            return action_failure("dups", as_json, 1, "app_outdated",
+                "the running Sift is older than this sift command (it cannot list files for dups): \
+                 quit and reopen it (`sift quit --wait 60`, `sift start`)", json!({}));
+        }
+        let dirs: Vec<&str> = end["dirs"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        let message = if dirs.is_empty() { message } else { format!("{}: {message}", dirs.join(", ")) };
+        return action_failure("dups", as_json, ERROR, end["code"].as_str().unwrap_or("failed"), &message, json!({"dirs": end["dirs"]}));
+    }
+    // An index root that is reached through a symlink puts that link into every path.
+    scan.real_paths = end["root"].as_str().map(std::path::Path::new).is_some_and(|root| root.canonicalize().is_ok_and(|real| real == root));
+    let Some(report) = scan.finish() else { return timed_out(&progress) };
+    let mut skipped = scan.skipped.clone();
+    skipped.excluded = end["excluded"].as_u64().unwrap_or(0);
+    skipped.builtin = end["builtin"].as_u64().unwrap_or(0);
+    skipped.symlinks += end["symlinks"].as_u64().unwrap_or(0);
+    let shown = &report.groups[..report.groups.len().min(max_groups)];
+    if as_json {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut out = json!({
+            "ok": true,
+            "command": "dups",
+            "live": true,
+            "total": report.groups.len(),
+            "shown": shown.len(),
+            "groups": shown,
+            "listed": progress.listed.load(Relaxed),
+            "candidates": report.candidates,
+            "hashed": report.hashed,
+            "bytes_read": progress.bytes_read.load(Relaxed),
+            "unreadable": scan.unreadable,
+            "skipped": skipped,
+            "full_disk_access": full_disk_access,
+            "min_size": min_size,
+            "elapsed_ms": started.elapsed().as_millis() as u64,
+            "state": end["state"],
+            "rebuild_required": end["rebuild_required"],
+            "repairing": end["repairing"],
+        });
+        if !exclude_not_found.is_empty() {
+            out["exclude_not_found"] = json!(exclude_not_found);
+        }
+        print_line(&out)?;
+        return Ok(0);
+    }
+    for group in shown {
+        println!("{} bytes × {}  sha256:{}", group.size, group.paths.len(), group.hash);
+        for copy in &group.paths {
+            match copy.links {
+                0 | 1 => println!("  {}", copy.path),
+                links => println!("  {}  (inode {}, {links} hard links)", copy.path, copy.inode),
+            }
+            for link in &copy.hard_links {
+                println!("    = {link}");
+            }
+        }
+    }
+    if shown.len() < report.groups.len() {
+        eprintln!("… {} of {} groups (use --limit 0 for all)", shown.len(), report.groups.len());
+    }
+    if shown.is_empty() {
+        eprintln!("sift: no identical files among the {} listed", progress.listed.load(std::sync::atomic::Ordering::Relaxed));
+    }
+    for (count, what) in [
+        (scan.unreadable, "could not be read"),
+        (skipped.cloud_only, "are only in the cloud"),
+        (skipped.changed, "changed while they were read"),
+        (skipped.needs_full_disk_access, "are in folders macOS asks about (give the terminal Full Disk Access to include them)"),
+    ] {
+        if count > 0 {
+            eprintln!("sift: note: {count} files {what}");
+        }
+    }
+    if end["rebuild_required"] == json!(true) {
+        eprintln!("sift: note: the index is incomplete (lost file events; rebuild pending), so files may be missing");
+    }
+    Ok(0)
+}
+
+/// One line on stderr every five seconds, until the command has its answer.
+fn report_progress(progress: std::sync::Weak<dups::Progress>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(Duration::from_secs(5));
+            let Some(progress) = progress.upgrade() else { return };
+            eprintln!(
+                "sift: dups: {} files listed, {} compared, {:.1} GB read",
+                progress.listed.load(Relaxed), progress.compared.load(Relaxed), progress.bytes_read.load(Relaxed) as f64 / 1e9
+            );
+        }
+    });
+}
+
+// ── space ───────────────────────────────────────────────────────────────────
+
+/// Bytes the way Finder shows them (1 KB = 1000 bytes).
+fn human_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 6] = ["B", "KB", "MB", "GB", "TB", "PB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1000.0 && unit + 1 < UNITS.len() {
+        value /= 1000.0;
+        unit += 1;
+    }
+    if unit == 0 { format!("{bytes} B") } else { format!("{value:.1} {}", UNITS[unit]) }
+}
+
+fn grouped(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn space_rows(item: &Value, indent: usize) {
+    for child in item["items"].as_array().into_iter().flatten() {
+        let folder = child["kind"] == "folder";
+        let mut name = child["name"].as_str().unwrap_or_default().to_owned();
+        if folder {
+            name.push('/');
+        }
+        if child["unreadable"] == json!(true) {
+            name.push_str("  (could not be read)");
+        }
+        println!(
+            "{:>10}  {:>10}  {:>11}  {}{}",
+            human_bytes(child["allocated"].as_u64().unwrap_or(0)),
+            human_bytes(child["private"].as_u64().unwrap_or(0)),
+            grouped(child["files"].as_u64().unwrap_or(0)),
+            "  ".repeat(indent),
+            name
+        );
+        if folder {
+            space_rows(child, indent + 1);
+        }
+    }
+    let rest = &item["rest"];
+    if rest["count"].as_u64().unwrap_or(0) > 0 {
+        println!(
+            "{:>10}  {:>10}  {:>11}  {}({} smaller items)",
+            human_bytes(rest["allocated"].as_u64().unwrap_or(0)),
+            human_bytes(rest["private"].as_u64().unwrap_or(0)),
+            grouped(rest["files"].as_u64().unwrap_or(0)),
+            "  ".repeat(indent),
+            grouped(rest["count"].as_u64().unwrap_or(0))
+        );
+    }
+}
+
+fn space(args: &[String]) -> Result<u8> {
+    use sift_core::space;
+    use std::sync::atomic::Ordering::Relaxed;
+    let started = Instant::now();
+    let as_json = args.iter().take_while(|a| *a != "--").any(|a| a == "--json");
+    let usage = |message: String| action_failure("space", as_json, ERROR, "usage", &message, json!({}));
+    let p = match parse("space", args, &["--json"], &["--depth", "--top", "-n", "--timeout"], true) {
+        Ok(Some(p)) => p,
+        Ok(None) => return show_help(Some("space")),
+        Err(e) => return usage(format!("{e:#}")),
+    };
+    if p.words.len() > 1 {
+        return usage(format!("`sift space` takes one folder, got {}", p.words.len()));
+    }
+    let number = |names: &[&str], default: usize| -> Result<usize> {
+        match p.opts.iter().rev().find(|(n, _)| names.contains(&n.as_str())) {
+            None => Ok(default),
+            Some((name, v)) => {
+                let v = v.as_deref().unwrap_or_default();
+                v.parse::<usize>().with_context(|| format!("{name} expects a number, got {v:?}"))
+            }
+        }
+    };
+    let (depth, top, limit) = match (number(&["--depth"], 1), number(&["--top", "-n"], 20), p.secs("--timeout")) {
+        (Ok(depth), Ok(top), Ok(limit)) => (depth, top, limit),
+        (Err(e), ..) | (_, Err(e), _) | (.., Err(e)) => return usage(format!("{e:#}")),
+    };
+    if depth > 64 {
+        return usage("--depth goes up to 64".into());
+    }
+    let path = match p.words.first() {
+        Some(word) => match named_path(word) {
+            Ok(path) => path,
+            Err(e) => return usage(format!("{e:#}")),
+        },
+        None => PathBuf::from("/"),
+    };
+    let full_disk_access = has_full_disk_access();
+    let options = space::Options { deadline: limit.map(|limit| started + limit), full_disk_access };
+    let progress = std::sync::Arc::new(space::Progress::default());
+    {
+        let progress = std::sync::Arc::downgrade(&progress);
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_secs(5));
+                let Some(progress) = progress.upgrade() else { return };
+                eprintln!(
+                    "sift: space: {} folders, {} files, {} so far",
+                    grouped(progress.folders.load(Relaxed)), grouped(progress.files.load(Relaxed)), human_bytes(progress.allocated.load(Relaxed))
+                );
+            }
+        });
+    }
+    let tree = match space::measure(&path, &options, &progress) {
+        Ok(tree) => tree,
+        Err(failure) => {
+            let exit = match failure {
+                space::Failure::Timeout => TIMEOUT,
+                space::Failure::Failed(_) => 1,
+                _ => ERROR,
+            };
+            let message = if failure == space::Failure::Timeout {
+                format!(
+                    "not done within {:.1} s ({} folders read); allow more time or name a smaller folder",
+                    limit.unwrap_or_default().as_secs_f64(),
+                    progress.folders.load(Relaxed)
+                )
+            } else {
+                failure.message()
+            };
+            return action_failure("space", as_json, exit, failure.code(), &message, json!({}));
+        }
+    };
+    drop(progress);
+    let Some(out) = tree.level(&tree.real, depth, top) else { bail!("the measured folder is missing from its own tree") };
+    if as_json {
+        print_line(&out)?;
+        return Ok(0);
+    }
+    println!(
+        "{}: {} on disk, {} freed if deleted, {} files in {} folders ({:.1} s)",
+        out["path"].as_str().unwrap_or_default(),
+        human_bytes(out["allocated"].as_u64().unwrap_or(0)),
+        human_bytes(out["private"].as_u64().unwrap_or(0)),
+        grouped(out["files"].as_u64().unwrap_or(0)),
+        grouped(out["folders"].as_u64().unwrap_or(0)),
+        tree.elapsed_ms as f64 / 1000.0
+    );
+    if let Some(volume) = &tree.volume {
+        println!("volume {}: {} in all, {} available ({})", volume.mount, human_bytes(volume.total), human_bytes(volume.available), volume.format);
+    }
+    println!();
+    println!("{:>10}  {:>10}  {:>11}  NAME", "SIZE", "FREES", "FILES");
+    space_rows(&out, 0);
+    let skipped = &out["skipped"];
+    for (key, what) in [
+        ("needs_full_disk_access", "folders macOS asks about were left out (give the terminal Full Disk Access to include them)"),
+        ("unreadable", "folders could not be read; their sizes are not included"),
+        ("other_volumes", "other volumes inside were not entered"),
+        ("cloud_only", "items are only in the cloud (not downloaded)"),
+    ] {
+        let count = skipped[key].as_u64().unwrap_or(0);
+        if count > 0 {
+            eprintln!("sift: note: {} {what}", grouped(count));
+        }
+    }
     Ok(0)
 }
 
@@ -1067,6 +1909,9 @@ fn status(args: &[String]) -> Result<u8> {
             println!("unsaved changes: {}", v["unsaved_changes"]);
             println!("snapshot writes: {}", v["snapshot_writes"]);
             println!("full walks: {}", v["walks"]);
+            if let Some(at) = v["last_audit"]["at"].as_u64() {
+                println!("last daily audit: {} -> {} entries (unix {at})", v["last_audit"]["before"], v["last_audit"]["after"]);
+            }
             let reason = v["rebuild_reason"].as_str().unwrap_or_default();
             println!("rebuild required: {}{}", yes(&v["rebuild_required"]), if reason.is_empty() { String::new() } else { format!(" ({})", reason.lines().last().unwrap_or(reason)) });
             println!("background repair running: {}", yes(&v["repairing"]));
@@ -1129,6 +1974,7 @@ fn config(args: &[String]) -> Result<u8> {
         "root": config.root,
         "ignore_paths": config.ignore_paths,
         "include_paths": config.include_paths,
+        "dups_exclude": config.dups_exclude,
         "support_dir": config.support_dir,
         "source": if dir.join("config.json").exists() { "config.json" } else { "defaults" },
     });
@@ -1145,7 +1991,8 @@ fn config_set(args: &[String]) -> Result<u8> {
         "config set",
         args,
         &["--defaults", "--dry-run", "--json"],
-        &["--root", "--ignore-add", "--ignore-remove", "--include-add", "--include-remove", "--wait"],
+        &["--root", "--ignore-add", "--ignore-remove", "--include-add", "--include-remove",
+          "--dups-exclude-add", "--dups-exclude-remove", "--wait"],
         false,
     )?
     else {
@@ -1158,6 +2005,8 @@ fn config_set(args: &[String]) -> Result<u8> {
         ignore_remove: p.values("--ignore-remove"),
         include_add: p.values("--include-add"),
         include_remove: p.values("--include-remove"),
+        dups_exclude_add: p.values("--dups-exclude-add"),
+        dups_exclude_remove: p.values("--dups-exclude-remove"),
     };
     if edit.is_empty() {
         bail!("config set needs a change (see `sift config set --help`)");
@@ -1502,12 +2351,26 @@ fn lifecycle_app() -> Option<PathBuf> {
     exe.is_file().then_some(exe)
 }
 
+/// The commands added on 2026-11-24 give `error` as {code, message}, the form the convention
+/// for agent commands asks of new ones; the older commands keep `error` as text. `command`,
+/// `code` and `exit` are there in both.
+const OBJECT_ERRORS: &[&str] = &["config language", "menu-bar", "diagnostics", "feedback", "space", "trash put-back"];
+
+fn error_value(command: &str, code: &str, message: &str) -> Value {
+    if OBJECT_ERRORS.contains(&command) {
+        json!({"code": code, "message": message})
+    } else {
+        json!(message)
+    }
+}
+
 /// The forwarding itself failed (or was refused here): `sift`'s failure object with the
 /// same `command` and `code` fields the app adds to these commands' failures.
 fn lifecycle_failure(words: &[String], exit: u8, code: &str, message: &str) -> Result<u8> {
     if words.iter().any(|w| w == "--json") {
         let command = positionals(words).into_iter().take(2).collect::<Vec<_>>().join(" ");
-        let mut out = json!({"ok": false, "command": command, "code": code, "error": message, "exit": exit});
+        let error = error_value(&command, code, message);
+        let mut out = json!({"ok": false, "command": command, "code": code, "error": error, "exit": exit});
         if exit == NOT_RUNNING {
             out["running"] = json!(false);
         }
@@ -1517,7 +2380,7 @@ fn lifecycle_failure(words: &[String], exit: u8, code: &str, message: &str) -> R
     Ok(exit)
 }
 
-/// `sift config status|export|import|sync …` and `sift update check|install`. `words` starts at the
+/// `sift config status|export|import|sync|language …` and `sift update check|install`. `words` starts at the
 /// verb and goes to the app executable unchanged; its stdout, stderr and exit code come
 /// back unchanged. Nothing is parsed or re-implemented here, and a running Sift is not
 /// touched by the forwarding: it follows the change on its own.
@@ -1566,7 +2429,11 @@ fn lifecycle(words: &[String]) -> Result<u8> {
         .and_then(|v| v.parse::<f64>().ok())
         .filter(|s| s.is_finite() && *s > 0.0)
         .unwrap_or(if named.first() == Some(&"update") && named.get(1) == Some(&"install") { INSTALL_SECONDS } else { LIFECYCLE_SECONDS });
-    let readback = if named.first() == Some(&"update") { "sift update check" } else { "sift config status" };
+    let readback = match (named.first(), named.get(1)) {
+        (Some(&"update"), _) => "sift update check",
+        (_, Some(&"language")) => "sift config language",
+        _ => "sift config status",
+    };
     use std::{io::Read, process::Stdio};
     let mut child = match std::process::Command::new(&app)
         .args(words)
@@ -1627,7 +2494,7 @@ fn lifecycle(words: &[String]) -> Result<u8> {
     Ok(code.clamp(0, 255) as u8)
 }
 
-// ── the app's own actions: trash, hotkey, login-item ────────────────────────
+// ── the app's own actions: trash, hotkey, login-item, menu-bar, diagnostics ─
 
 /// A failure of one of these commands in `sift`'s shape, with the `command` and `code`
 /// the 配置与更新 commands also carry and whatever state the app reported (`extra`).
@@ -1637,7 +2504,7 @@ fn action_failure(command: &str, as_json: bool, exit: u8, code: &str, message: &
         out["ok"] = json!(false);
         out["command"] = json!(command);
         out["code"] = json!(code);
-        out["error"] = json!(message);
+        out["error"] = error_value(command, code, message);
         out["exit"] = json!(exit);
         if exit == NOT_RUNNING {
             out["running"] = json!(false);
@@ -1672,14 +2539,17 @@ fn ask_app(command: &str, action: Value, timeout: Duration, as_json: bool) -> Re
         return Ok(AppReply::Done(reply));
     }
     let message = reply["error"].as_str().unwrap_or("Sift reported a failure").to_owned();
-    if message.starts_with("unknown op") {
+    // "unknown op": no app actions at all (build 12 or earlier); "unknown action": not this one.
+    if message.starts_with("unknown op") || message.starts_with("unknown action") {
         return action_failure(
             command,
             as_json,
             1,
             "app_outdated",
-            "the running Sift is older than this sift command (it has no trash, hotkey or login-item commands): \
-             quit and reopen it (`sift quit --wait 60`, `sift start`)",
+            &format!(
+                "the running Sift is older than this sift command (it does not know {command}): \
+                 quit and reopen it (`sift quit --wait 60`, `sift start`)"
+            ),
             json!({}),
         )
         .map(AppReply::Failed);
@@ -1773,8 +2643,48 @@ fn trash(args: &[String]) -> Result<u8> {
         AppReply::Failed(code) => return Ok(code),
     };
     let trashed = reply["trashed"].clone();
-    print_line(&json!({"ok": true, "command": "trash", "count": trashed.as_array().map_or(0, Vec::len), "trashed": trashed}))?;
+    let mut out = json!({"ok": true, "command": "trash", "count": trashed.as_array().map_or(0, Vec::len), "trashed": trashed});
+    if let Some(warning) = reply.get("warning") { out["warning"] = warning.clone(); }
+    print_line(&out)?;
     Ok(0)
+}
+
+fn trash_put_back(args: &[String]) -> Result<u8> {
+    const CMD: &str = "trash put-back";
+    let parsed = match parse(CMD, args, &["--yes", "--json"], &["--timeout"], true) {
+        Ok(Some(p)) => p,
+        Ok(None) => return show_help(Some(CMD)),
+        Err(e) => return shaped(CMD, true, true, e),
+    };
+    if parsed.words.is_empty() || parsed.words.iter().any(String::is_empty) {
+        return action_failure(CMD, true, ERROR, "usage", "provide the trash_path of each item to restore", json!({}));
+    }
+    let timeout = match parsed.secs("--timeout") {
+        Ok(value) => value.unwrap_or(Duration::from_secs(120)),
+        Err(e) => return shaped(CMD, true, true, e),
+    };
+    let mut paths = Vec::new();
+    for word in &parsed.words {
+        let path = match typed_path(word) {
+            Ok(path) => path,
+            Err(e) => return shaped(CMD, true, true, e),
+        };
+        if !paths.contains(&path) { paths.push(path); }
+    }
+    if !parsed.has("--yes") {
+        return action_failure(CMD, true, ERROR, "confirmation_required", "add --yes to restore these items", json!({"paths": paths}));
+    }
+    let request = json!({"action":"trash_put_back", "paths":paths, "confirmed":true});
+    match ask_app(CMD, request, timeout, true) {
+        Ok(AppReply::Done(mut reply)) => {
+            reply["command"] = json!(CMD);
+            print_line(&reply)?;
+            Ok(0)
+        }
+        Ok(AppReply::NotRunning) => app_not_running(CMD, true),
+        Ok(AppReply::Failed(exit)) => Ok(exit),
+        Err(e) => shaped(CMD, true, false, e),
+    }
 }
 
 /// The app's hotkey answer as the commands print it: the stored combination also in the
@@ -1929,6 +2839,148 @@ fn login_item(args: &[String]) -> Result<u8> {
         }
         AppReply::NotRunning => app_not_running("login-item", as_json),
         AppReply::Failed(code) => Ok(code),
+    }
+}
+
+/// For a command of `OBJECT_ERRORS`: an error that has no shape yet, in its failure shape.
+/// `usage`: the words could not be read (exit 2); otherwise the operation failed (exit 1).
+fn shaped(command: &str, as_json: bool, usage: bool, e: anyhow::Error) -> Result<u8> {
+    let (exit, code) = if e.downcast_ref::<SocketBlocked>().is_some() {
+        (ERROR, "socket_blocked")
+    } else if e.downcast_ref::<TimedOut>().is_some() {
+        (TIMEOUT, "timeout")
+    } else if usage {
+        (ERROR, "usage")
+    } else {
+        (1, "failed")
+    };
+    action_failure(command, as_json, exit, code, &format!("{e:#}"), json!({}))
+}
+
+/// Whether --json was typed, also when the words cannot be parsed.
+fn wants_json(args: &[String]) -> bool {
+    args.iter().take_while(|a| *a != "--").any(|a| a == "--json")
+}
+
+/// `sift menu-bar [on|off]`: Settings › Show in Menu Bar.
+fn menu_bar(args: &[String]) -> Result<u8> {
+    let as_json = wants_json(args);
+    let words = match parse("menu-bar", args, &["--json"], &[], true) {
+        Ok(Some(p)) => p.words,
+        Ok(None) => return show_help(Some("menu-bar")),
+        Err(e) => return shaped("menu-bar", as_json, true, e),
+    };
+    let wanted = match words.as_slice() {
+        [] => None,
+        [word] if word == "on" => Some(true),
+        [word] if word == "off" => Some(false),
+        _ => {
+            let e = anyhow::anyhow!("menu-bar takes on or off, or nothing to show the state (see `sift menu-bar --help`)");
+            return shaped("menu-bar", as_json, true, e);
+        }
+    };
+    menu_bar_ask(wanted, as_json).or_else(|e| shaped("menu-bar", as_json, false, e))
+}
+
+fn menu_bar_ask(wanted: Option<bool>, as_json: bool) -> Result<u8> {
+    if let Some(on) = wanted {
+        return match ask_app("menu-bar", json!({"action": "menu_bar_set", "on": on}), Duration::from_secs(20), as_json)? {
+            AppReply::Done(reply) => {
+                print_line(&json!({
+                    "ok": true, "command": "menu-bar", "running": true, "action": if on { "on" } else { "off" },
+                    "menu_bar": reply["menu_bar"], "icon_shown": reply["icon_shown"], "changed": reply["changed"],
+                }))?;
+                Ok(0)
+            }
+            AppReply::NotRunning => app_not_running("menu-bar", as_json),
+            AppReply::Failed(code) => Ok(code),
+        };
+    }
+    let v = match ask_app("menu-bar", json!({"action": "menu_bar"}), Duration::from_secs(20), as_json)? {
+        AppReply::Done(reply) => json!({
+            "ok": true, "command": "menu-bar", "running": true,
+            "menu_bar": reply["menu_bar"], "icon_shown": reply["icon_shown"],
+        }),
+        AppReply::Failed(code) => return Ok(code),
+        // Like `status`: the stored choice is known, the icon only to a running Sift.
+        AppReply::NotRunning => json!({
+            "ok": true, "command": "menu-bar", "running": false, "exit": NOT_RUNNING,
+            "menu_bar": prefs::gui()["menu_bar"], "icon_shown": Value::Null,
+        }),
+    };
+    let running = v["running"] == json!(true);
+    if as_json {
+        print_line(&v)?;
+    } else {
+        println!("show in menu bar: {}", if v["menu_bar"] == json!(true) { "on" } else { "off" });
+        if running {
+            println!("icon in the menu bar now: {}", if v["icon_shown"] == json!(true) { "yes" } else { "no" });
+        } else {
+            println!("Sift.app is not running (this is the stored choice)");
+        }
+    }
+    Ok(if running { 0 } else { NOT_RUNNING })
+}
+
+/// `sift diagnostics` and `sift feedback`: the documents behind Export Diagnostics… and Report an Issue….
+fn diagnostics(command: &str, args: &[String]) -> Result<u8> {
+    let as_json = wants_json(args);
+    let valued: &[&str] = if command == "feedback" { &["-o", "--description"] } else { &["-o"] };
+    let p = match parse(command, args, &["--json", "--force"], valued, false) {
+        Ok(Some(p)) => p,
+        Ok(None) => return show_help(Some(command)),
+        Err(e) => return shaped(command, as_json, true, e),
+    };
+    let usage = |message: &str| shaped(command, as_json, true, anyhow::anyhow!("{message} (see `sift {command} --help`)"));
+    let mut action = json!({"action": command});
+    if command == "feedback" {
+        let Some(note) = p.value("--description") else {
+            return usage("feedback needs --description <text>");
+        };
+        action["description"] = json!(note);
+    }
+    let destination = match p.value("-o") {
+        None if p.has("--force") => return usage("--force goes with -o"),
+        None => None,
+        Some("-" | "") => return usage("-o names a file; leave it out to print the document"),
+        Some(word) => match typed_path(word) {
+            Ok(path) => Some(path),
+            Err(e) => return shaped(command, as_json, true, e),
+        },
+    };
+    diagnostics_ask(command, action, destination, p.has("--force"), as_json).or_else(|e| shaped(command, as_json, false, e))
+}
+
+fn diagnostics_ask(command: &str, action: Value, destination: Option<PathBuf>, force: bool, as_json: bool) -> Result<u8> {
+    let exists = |path: &std::path::Path| {
+        action_failure(command, as_json, ERROR, "file_exists", &format!("{} exists; add --force to replace it", path.display()), json!({}))
+    };
+    if let Some(path) = destination.as_deref().filter(|path| !force && std::fs::symlink_metadata(path).is_ok()) {
+        return exists(path);
+    }
+    let reply = match ask_app(command, action, Duration::from_secs(20), as_json)? {
+        AppReply::Done(reply) => reply,
+        AppReply::NotRunning => return app_not_running(command, as_json),
+        AppReply::Failed(code) => return Ok(code),
+    };
+    let document = reply["document"].as_str().context("Sift's answer holds no document")?;
+    let Some(path) = destination else {
+        if as_json {
+            let mut out = json!({"ok": true, "command": command});
+            out[command] = serde_json::from_str(document).context("Sift's document is not JSON")?;
+            print_line(&out)?;
+        } else {
+            println!("{document}");
+        }
+        return Ok(0);
+    };
+    match write_named_file(&path, document.as_bytes(), force) {
+        Ok(()) => {
+            print_line(&json!({"ok": true, "command": command, "path": path, "bytes": document.len()}))?;
+            Ok(0)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => exists(&path),
+        Err(e) => action_failure(command, as_json, 1, "export_failed", &format!("cannot write {}: {e}", path.display()), json!({})),
     }
 }
 
@@ -2140,6 +3192,8 @@ mod prefs {
             "case_insensitive": flag("caseInsensitive", true),
             "show_folder_scope": flag("showFolderScope", false),
             "hotkey": match read("hotkey") { Some(Pref::Text(s)) => hotkey(&s), _ => Value::Null },
+            // Unset means on, as the app registers it.
+            "menu_bar": flag("menuBar", true),
         })
     }
 }

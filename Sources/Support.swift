@@ -23,7 +23,7 @@ enum Format {
         return f
     }()
 
-    static func size(_ row: FileRow) -> String {
+    static func size(_ row: ResultRow) -> String {
         if row.isDirectory { return "—" }
         return row.known && row.size >= 0 ? sizeFormatter.string(fromByteCount: row.size) : ""
     }
@@ -72,7 +72,7 @@ final class IconCache {
         return image
     }
 
-    func icon(for row: FileRow) -> NSImage {
+    func icon(for row: ResultRow) -> NSImage {
         let ext = (row.path as NSString).pathExtension.lowercased()
         if row.isDirectory && ext.isEmpty { return folder }
         let perPath = row.isDirectory || ext == "app"

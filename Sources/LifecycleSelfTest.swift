@@ -178,6 +178,141 @@ final class LifecycleSelfTest {
     private func sift(_ words: String...) async -> Outcome { await launch(link, words + ["--json"]) }
     private func siftText(_ words: String...) async -> Outcome { await launch(link, words) }
 
+    /// Exercise the confirmation, source identity and exclusive destination using only the mounted test volume.
+    private func checkPutBack(rows: [[String: String]], file: URL, folder: URL, volume: URL) async {
+        let files = FileManager.default
+        guard let filePath = rows.first(where: { $0["path"] == file.path })?["trash_path"],
+              let folderPath = rows.first(where: { $0["path"] == folder.path })?["trash_path"],
+              [filePath, folderPath].allSatisfy({ $0.hasPrefix(volume.path + "/.Trashes/") }) else {
+            check("put_back_fixture_is_on_the_private_volume", false)
+            return
+        }
+        let noYes = await sift("trash", "put-back", filePath)
+        check("put_back_requires_yes_before_moving", noYes.code == 2 && noYes.errorCode == "confirmation_required"
+              && files.fileExists(atPath: filePath) && !files.fileExists(atPath: file.path))
+        let untracked = await sift("trash", "put-back", volume.path, "--yes")
+        check("put_back_refuses_a_path_sift_never_trashed", untracked.code == 1 && untracked.errorCode == "put_back_failed"
+              && files.fileExists(atPath: volume.path))
+        let placeholder = Data("new occupant".utf8)
+        do {
+            let parked = volume.appendingPathComponent("parked-original")
+            let trashURL = URL(fileURLWithPath: filePath)
+            try files.moveItem(at: trashURL, to: parked)
+            try placeholder.write(to: trashURL, options: .withoutOverwriting)
+            let changed = await sift("trash", "put-back", filePath, "--yes")
+            check("put_back_rejects_reused_trash_path", changed.code == 1 && changed.errorCode == "put_back_failed"
+                  && !files.fileExists(atPath: file.path) && (try? Data(contentsOf: trashURL)) == placeholder, changed.stdout)
+            try files.moveItem(at: trashURL, to: file) // Occupy the original name; restore the real Trash item for the retry.
+            try files.moveItem(at: parked, to: trashURL)
+            let mixed = await sift("trash", "put-back", filePath, folderPath, "--yes")
+            check("put_back_keeps_occupied_name_and_restores_the_other_folder", mixed.code == 1 && mixed.errorCode == "put_back_failed"
+                  && mixed.body["count"] as? Int == 1 && (mixed.body["failed"] as? [[String: String]])?.first?["path"] == file.path
+                  && (try? Data(contentsOf: file)) == placeholder && files.fileExists(atPath: filePath)
+                  && files.fileExists(atPath: folder.appendingPathComponent("inner.txt").path), mixed.stdout)
+            try files.moveItem(at: file, to: parked)
+            let retry = await sift("trash", "put-back", filePath, "--yes")
+            check("put_back_retries_just_the_remaining_file", retry.code == 0 && retry.body["command"] as? String == "trash put-back"
+                  && (retry.body["restored"] as? [[String: String]])?.first?["path"] == file.path
+                  && (try? Data(contentsOf: file)) == Data("x".utf8) && !files.fileExists(atPath: filePath), retry.stdout)
+        } catch { check("put_back_volume_io", false, error.localizedDescription) }
+
+        // The window's ⌘⌫ (WindowTrash: the shared FileRow.trash, no dialog). The status line says what moved, with the
+        // shared UndoNotice's Undo; ⌘Z and that button are one step, putting the batch back once through the same
+        // FileActions.putBack (the shared FileRow.putBack) as the command, which can put back what the window moved
+        // (the same receipt). This run never ends an event, so each case starts on an emptied undo stack
+        // (UndoNotice.clearForSelfTest, as the shared part says): its steps are a group of their own.
+        let undoFile = volume.appendingPathComponent("window-undo.txt")
+        files.createFile(atPath: undoFile.path, contents: placeholder)
+        let undoManager = search.window?.undoManager
+        UndoNotice.clearForSelfTest(undoManager)
+        let batch = search.moveToTrash(urls: [undoFile])
+        let notice = search.refreshStatusForTesting().status
+        let buttonShown = search.undoButtonShownForTesting
+        let moved = !files.fileExists(atPath: undoFile.path)
+            && batch.items.first.map { $0.trashed.path.hasPrefix(volume.path + "/.Trashes/") && files.fileExists(atPath: $0.trashed.path) } == true
+        let receipt = batch.items.first.map { (try? FileActions.recorded($0.trashed.path))?.transaction == $0.transaction } == true
+        undoManager?.undo()
+        check("window_trash_moves_without_a_dialog_and_undo_puts_back", moved && receipt && buttonShown && notice.contains(Format.count(1))
+              && notice.contains("⌘Z") && (try? Data(contentsOf: undoFile)) == placeholder && !search.undoButtonShownForTesting,
+              ["notice": notice, "button": buttonShown, "receipt": receipt])
+        UndoNotice.clearForSelfTest(undoManager)
+        let second = search.moveToTrash(urls: [undoFile])
+        let pressed = search.pressUndoForTesting()
+        // In a real event the group is closed and Undo is ⌘Z itself (undo()); in this never-ending event it takes its
+        // step off the stack and runs it (UndoNotice). Either way the batch goes back once and Undo goes away.
+        check("window_trash_undo_button_puts_back_once", pressed && second.putBackRuns == 1 && (try? Data(contentsOf: undoFile)) == placeholder
+              && !search.undoButtonShownForTesting && search.refreshStatusForTesting().status.contains(Format.count(1)),
+              ["pressed": pressed, "runs": second.putBackRuns, "status": search.refreshStatusForTesting().status])
+        UndoNotice.clearForSelfTest(undoManager)
+        let third = search.moveToTrash(urls: [undoFile])
+        if let path = third.items.first?.trashed.path {
+            let cli = await sift("trash", "put-back", path, "--yes")
+            undoManager?.undo()   // the command already put it back: ⌘Z then restores nothing and moves nothing
+            check("command_puts_back_what_the_window_moved", cli.code == 0 && (try? Data(contentsOf: undoFile)) == placeholder
+                  && !files.fileExists(atPath: path) && search.refreshStatusForTesting().status.contains(undoFile.path), cli.stdout)
+        } else { check("command_puts_back_what_the_window_moved", false, third.summary) }
+        try? files.removeItem(at: undoFile)
+        await checkSpaceTrash(volume: volume)
+    }
+
+    /// Window › Space… ⌘⌫ for real, on this run's volume: moved at once with no dialog, the level's numbers go down at
+    /// once, ⌘Z and the Undo button put it back and the numbers return.
+    private func checkSpaceTrash(volume: URL) async {
+        let files = FileManager.default
+        let base = volume.appendingPathComponent("space", isDirectory: true)
+        do {
+            try files.createDirectory(at: base, withIntermediateDirectories: true)
+            try Data(repeating: 0x61, count: 1_100_000).write(to: base.appendingPathComponent("big.bin"))
+            try Data(repeating: 0x62, count: 1_100_000).write(to: base.appendingPathComponent("other.bin"))
+        } catch { check("space_trash_fixture", false, error.localizedDescription); return }
+        defer { try? files.removeItem(at: base) }
+        let space = SpaceWindowController()
+        space.prepareOffscreen(size: NSSize(width: 900, height: 580))
+        defer { space.window?.close() }
+        guard await space.measureForTesting(base.path), space.select(nameForTesting: "big.bin"), let big = space.selectedURLForTesting else {
+            check("space_trash_measured", false, space.allRowNamesForTesting)
+            return
+        }
+        let before = space.levelAllocatedForTesting, summaryBefore = space.summaryForTesting
+        UndoNotice.clearForSelfTest(space.window?.undoManager)
+        let batch = space.moveToTrash(urls: [big])
+        let after = space.levelAllocatedForTesting
+        let gone = !files.fileExists(atPath: big.path)
+            && batch.items.first.map { $0.trashed.path.hasPrefix(volume.path + "/.Trashes/") && files.fileExists(atPath: $0.trashed.path) } == true
+        check("space_trash_moves_at_once_and_numbers_go_down", gone && before > 0 && after < before && after > 0
+              && space.summaryForTesting != summaryBefore && !space.allRowNamesForTesting.contains("big.bin")
+              && space.allRowNamesForTesting.contains("other.bin") && space.statusForTesting.contains("⌘Z") && space.undoButtonShownForTesting,
+              ["before": before, "after": after, "rows": space.allRowNamesForTesting, "status": space.statusForTesting])
+        space.window?.undoManager?.undo()
+        check("space_undo_puts_back_and_numbers_return", files.fileExists(atPath: big.path) && space.levelAllocatedForTesting == before
+              && space.summaryForTesting == summaryBefore && space.allRowNamesForTesting.contains("big.bin")
+              && space.selectedURLForTesting == big && !space.undoButtonShownForTesting,
+              ["allocated": space.levelAllocatedForTesting, "rows": space.allRowNamesForTesting, "status": space.statusForTesting])
+        guard space.select(nameForTesting: "other.bin"), let other = space.selectedURLForTesting else {
+            check("space_undo_button_puts_back", false, space.allRowNamesForTesting)
+            return
+        }
+        UndoNotice.clearForSelfTest(space.window?.undoManager)
+        let otherBatch = space.moveToTrash(urls: [other])
+        let dropped = space.levelAllocatedForTesting < before
+        let pressed = space.pressUndoForTesting()
+        check("space_undo_button_puts_back", pressed && dropped && otherBatch.putBackRuns == 1 && files.fileExists(atPath: other.path)
+              && space.levelAllocatedForTesting == before && !space.undoButtonShownForTesting,
+              ["pressed": pressed, "allocated": space.levelAllocatedForTesting, "status": space.statusForTesting])
+    }
+
+    /// A control of the Settings window object by its accessibility identifier, on whichever page it sits.
+    private func control(_ identifier: String, in panel: SettingsWindowController?) -> NSControl? {
+        guard let panel, let tabs = Mirror(reflecting: panel).descendant("tabs") as? NSTabView else { return nil }
+        func find(_ view: NSView) -> NSControl? {
+            if let control = view as? NSControl, control.accessibilityIdentifier() == identifier { return control }
+            for child in view.subviews { if let found = find(child) { return found } }
+            return nil
+        }
+        for item in tabs.tabViewItems { if let found = item.view.flatMap(find) { return found } }
+        return nil
+    }
+
     private var shown: Bool? {
         if let button = toggle as? NSButton { return button.state == .on }
         if let control = toggle as? NSSwitch { return control.state == .on }
@@ -302,6 +437,20 @@ final class LifecycleSelfTest {
             await productBasics(base: base, out: outDir, cloud: cloud, cloudFile: cloudFile, configFile: configFile, identifier: identifier)
             return finish()
         }
+        // What the lifecycle and cloud folders hold before `config status`: the update-feed section above already wrote and
+        // removed its seed there (an empty shared-update.plist since 2026-11-24 put isolated update preferences in this
+        // folder). "Status writes nothing" is: nothing added or changed by the status calls, not "the folders do not exist".
+        let folderState = { () -> [String: String] in
+            var state: [String: String] = [:]
+            for dir in [lifecycle, cloud] {
+                for name in (files.enumerator(atPath: dir.path)?.allObjects as? [String] ?? []) {
+                    let item = dir.appendingPathComponent(name), attributes = try? files.attributesOfItem(atPath: item.path)
+                    state[dir.lastPathComponent + "/" + name] = "\((attributes?[.size] as? NSNumber)?.intValue ?? -1)@\((attributes?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0)"
+                }
+            }
+            return state
+        }
+        let beforeStatus = folderState()
         let first = await sift("config", "status")
         let portable = ["defaults.caseInsensitive", "defaults.showFolderScope", "file.0.ignore_paths", "file.0.include_paths", "file.0.root"]
         check("status_reads_the_windows_settings", first.code == 0 && first.body["ok"] as? Bool == true && first.body["command"] as? String == "config status"
@@ -314,12 +463,16 @@ final class LifecycleSelfTest {
         check("status_carries_the_windows_sync_sentence", firstSentence?["text"] as? String == Self.off && firstSentence?["live"] as? Bool == true
               && ["app", "derived"].contains(firstSentence?["from"] as? String ?? "") && asText.code == 0 && asText.stdout.contains("同步状态：" + Self.off),
               [first.stdout, asText.stdout])
-        check("status_writes_nothing", !files.fileExists(atPath: lifecycle.path) && !files.fileExists(atPath: cloud.path))
+        let afterStatus = folderState()
+        check("status_writes_nothing", afterStatus == beforeStatus,
+              afterStatus.filter { beforeStatus[$0.key] != $0.value }.keys.sorted())
         // The CLI adds nothing and drops nothing: the same words to the app executable give the same bytes and exit code.
         var forwarded = true
         for words in [["config", "status", "--json"], ["config", "status"], ["config", "sync", "maybe", "--json"], ["config", "sync", "on", "--json"],
                       ["config", "export", "--json"], ["update", "--json"], ["update", "check", "--json"], ["update", "check"],
-                      ["update", "install", "--json"], ["update", "install", "--dry-run", "--json"], ["update", "install", "--no-such", "--json"]] {
+                      ["update", "install", "--json"], ["update", "install", "--dry-run", "--json"], ["update", "install", "--no-such", "--json"],
+                      ["config", "language", "--json"], ["config", "language"], ["config", "language", "set", "nope", "--json"],
+                      ["config", "language", "set", "en", "--dry-run", "--json"]] {
             let ours = await launch(link, words), theirs = await launch(executable, words)
             if ours.code != theirs.code || ours.stdout != theirs.stdout || ours.stderr != theirs.stderr {
                 forwarded = false
@@ -567,7 +720,7 @@ final class LifecycleSelfTest {
         mark("help")
         let top = await siftText("--help"), own = await siftText("help", "update"), viaVerb = await siftText("config", "sync", "--help")
         let lines = (AppLifecycleCLI.helpRead(Lifecycle.command) + "\n" + AppLifecycleCLI.helpWrite(Lifecycle.command)).split(separator: "\n").map(String.init)
-        let listed = lines.count == 6 && lines.allSatisfy { top.stdout.contains("\n" + $0 + "\n") && own.stdout.contains("\n" + $0 + "\n") } && top.stdout.contains(AppLifecycleCLI.helpOptions)
+        let listed = lines.count == 8 && lines.allSatisfy { top.stdout.contains("\n" + $0 + "\n") && own.stdout.contains("\n" + $0 + "\n") } && top.stdout.contains(AppLifecycleCLI.helpOptions)
         // Every item of the window has a command now: nothing is announced as missing any more.
         check("help_lines_are_the_shared_layers_own", top.code == 0 && listed && !top.stdout.contains("暂无命令") && !own.stdout.contains("暂无命令")
               && top.stdout.contains(AppLifecycleCLI.helpWindowOnly(windowEntry: AppLifecycleCLI.updatesWindowEntry)) && viaVerb.stdout == own.stdout && viaVerb.code == 0,
@@ -706,6 +859,123 @@ final class LifecycleSelfTest {
               && loginBad.code == 2 && loginText.code == 0 && loginText.stdout == "login item: not_registered\n",
               [loginBefore.stdout, loginOn.stdout, loginOnAgain.stdout, loginOff.stdout, loginBad.stdout, loginText.stdout])
 
+        // Show in Menu Bar as a command: the switch's own function (MenuBarSetting.set). This run never puts an icon up
+        // (AppDelegate.updateMenuBar), so icon_shown stays false here; the stored choice, the open Settings window's
+        // switch and a fresh `sift status` are what must agree, whichever side changed it.
+        mark("menu_bar")
+        let menuSwitch = panel.flatMap { Mirror(reflecting: $0).descendant("menuBar") as? NSSwitch }
+        panel?.showSystemSettings()
+        func storedMenuBar() async -> Bool? { ((await self.sift("status")).body["gui"] as? [String: Any])?["menu_bar"] as? Bool }
+        let menuBefore = await sift("menu-bar"), menuStatusBefore = await storedMenuBar(), switchBefore = menuSwitch?.state
+        let menuOff = await sift("menu-bar", "off"), menuStatusOff = await storedMenuBar(), switchOff = menuSwitch?.state
+        let menuOffAgain = await sift("menu-bar", "off"), menuShown = await sift("menu-bar"), menuText = await siftText("menu-bar")
+        let menuBad = await sift("menu-bar", "maybe")
+        check("menu_bar_command_is_the_settings_switch", menuBefore.code == 0 && menuBefore.body["menu_bar"] as? Bool == true
+              && menuStatusBefore == true && switchBefore == .on
+              && menuOff.code == 0 && menuOff.body["menu_bar"] as? Bool == false && menuOff.body["changed"] as? Bool == true && menuOff.body["action"] as? String == "off"
+              && menuStatusOff == false && switchOff == .off && UserDefaults.standard.object(forKey: MenuBarSetting.key) as? Bool == false
+              && menuOffAgain.code == 0 && menuOffAgain.body["changed"] as? Bool == false && menuShown.body["menu_bar"] as? Bool == false
+              && menuShown.body["icon_shown"] as? Bool == false && menuText.code == 0 && menuText.stdout.hasPrefix("show in menu bar: off\n")
+              && menuBad.code == 2 && menuBad.errorCode == "usage" && (menuBad.body["error"] as? [String: Any])?["code"] as? String == "usage",
+              [menuBefore.stdout, menuOff.stdout, menuOffAgain.stdout, menuShown.stdout, menuBad.stdout])
+        // The window's switch turned back on is what the next command reads.
+        menuSwitch?.state = .on
+        let menuSent = menuSwitch.flatMap { control in control.action.map { NSApp.sendAction($0, to: control.target, from: control) } } ?? false
+        let menuFromWindow = await sift("menu-bar"), menuStatusOn = await storedMenuBar(), menuOnAgain = await sift("menu-bar", "on")
+        check("menu_bar_switch_is_read_by_the_command", menuSent && menuFromWindow.body["menu_bar"] as? Bool == true && menuStatusOn == true
+              && menuOnAgain.code == 0 && menuOnAgain.body["changed"] as? Bool == false && menuSwitch?.state == .on, [menuFromWindow.stdout, menuOnAgain.stdout])
+
+        // Export Diagnostics… and Report an Issue… as commands: the bytes the two save panels write (SiftDiagnostics),
+        // without the search scope. Counters that move by themselves are left out of the comparison.
+        mark("diagnostics")
+        func steady(_ value: Any?) -> NSDictionary? {
+            guard var body = value as? [String: Any] else { return nil }
+            for key in ["now", "events", "files", "index_revision", "unsaved_changes", "snapshot_writes", "last_snapshot", "pending_event_batches"] { body[key] = nil }
+            return body as NSDictionary
+        }
+        func parsed(_ data: Data?) -> [String: Any]? { data.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any] }
+        let diagnosticsFile = base.appendingPathComponent("diagnostics.json"), feedbackFile = base.appendingPathComponent("feedback.json")
+        let diagnosticsShown = await sift("diagnostics"), diagnosticsText = await siftText("diagnostics")
+        let diagnosticsSaved = await sift("diagnostics", "-o", diagnosticsFile.path)
+        let diagnosticsBytes = try? Data(contentsOf: diagnosticsFile)
+        let windowDocument = parsed(try? SiftDiagnostics.diagnostics(engine))
+        check("diagnostics_are_the_windows_export_without_the_search_scope", diagnosticsShown.code == 0 && diagnosticsSaved.code == 0
+              && diagnosticsSaved.body["path"] as? String == diagnosticsFile.path && diagnosticsSaved.body["bytes"] as? Int == diagnosticsBytes?.count
+              && windowDocument?["diagnostic_scope"] is String && windowDocument?["state"] as? String == "ready"
+              && steady(parsed(diagnosticsBytes)) == steady(windowDocument) && steady(diagnosticsShown.body["diagnostics"]) == steady(windowDocument)
+              && steady(parsed(Data(diagnosticsText.stdout.utf8))) == steady(windowDocument)
+              && ["root", "support_dir", "ignore_paths", "include_paths"].allSatisfy { windowDocument?[$0] == nil }
+              && [diagnosticsShown.stdout, diagnosticsText.stdout, String(decoding: diagnosticsBytes ?? Data(), as: UTF8.self)].allSatisfy { !$0.isEmpty && !$0.contains(Self.fixture) && !$0.contains(support.path) },
+              [diagnosticsShown.stdout, diagnosticsSaved.stdout])
+        let diagnosticsAgain = await sift("diagnostics", "-o", diagnosticsFile.path), diagnosticsForced = await sift("diagnostics", "-o", diagnosticsFile.path, "--force")
+        let diagnosticsNowhere = await sift("diagnostics", "-o", base.appendingPathComponent("absent/diagnostics.json").path), diagnosticsWrong = await sift("diagnostics", "extra")
+        func objectCode(_ outcome: Outcome) -> String? { (outcome.body["error"] as? [String: Any])?["code"] as? String }
+        check("diagnostics_never_replace_a_file_unasked_and_say_why_they_failed", diagnosticsAgain.code == 2 && objectCode(diagnosticsAgain) == "file_exists"
+              && diagnosticsForced.code == 0 && diagnosticsNowhere.code == 1 && objectCode(diagnosticsNowhere) == "export_failed"
+              && diagnosticsWrong.code == 2 && objectCode(diagnosticsWrong) == "usage", [diagnosticsAgain.stdout, diagnosticsForced.stdout, diagnosticsNowhere.stdout, diagnosticsWrong.stdout])
+        let note = "多选后 ⌘⌫ 没有反应\n第二行"
+        let feedbackSaved = await sift("feedback", "--description", note, "-o", feedbackFile.path), feedbackShown = await sift("feedback", "--description", note)
+        let feedbackBare = await sift("feedback", "-o", feedbackFile.path, "--force")
+        let feedbackDocument = object(feedbackFile), windowReport = parsed(try? SiftDiagnostics.report(note, engine))
+        check("feedback_is_the_windows_report_file_and_is_not_sent", feedbackSaved.code == 0 && feedbackDocument?["description"] as? String == note
+              && feedbackDocument?.keys.sorted() == windowReport?.keys.sorted() && steady(feedbackDocument?["diagnostics"]) == steady(windowReport?["diagnostics"])
+              && (feedbackShown.body["feedback"] as? [String: Any])?["description"] as? String == note && feedbackBare.code == 2 && objectCode(feedbackBare) == "usage"
+              && object(feedbackFile)?["description"] as? String == note, [feedbackSaved.stdout, feedbackShown.stdout, feedbackBare.stdout])
+
+        // 界面语言 as a command: the row at the top of Settings, saved by the row's own function. An isolated run keeps
+        // the choice in its own folder (language.plist), never in a preference domain. Nothing is reopened.
+        mark("language")
+        // The one language row of the Settings window is the shared window's first group (Sift's page sits below it and
+        // has none of its own since 2026-12-01), so the row is read from the shared window object.
+        let languagePopup = (Mirror(reflecting: AppLifecycleUI.shared).descendant("language") as? LifecycleLanguageRow)?.popup, languageFile = lifecycle.appendingPathComponent("language.plist")
+        func languageShown() -> LifecycleLanguage? { languagePopup.map { LifecycleLanguage.allCases[max(0, $0.indexOfSelectedItem)] } }
+        check("settings_window_has_one_language_row", languagePopup != nil && control("appLanguage", in: panel) == nil,
+              ["shared_row": languagePopup != nil, "second_row_on_sifts_own_pages": control("appLanguage", in: panel) != nil])
+        let languageBefore = await sift("config", "language"), shownBefore = languageShown()
+        let shows = LifecycleText.language.rawValue, other: LifecycleLanguage = LifecycleText.language == .chinese ? .english : .chinese
+        check("language_read_is_the_settings_row", languageBefore.code == 0 && languageBefore.body["language"] as? String == "system" && shownBefore == .system
+              && (languageBefore.body["choices"] as? [[String: Any]])?.compactMap { $0["id"] as? String } == LifecycleLanguage.allCases.map(\.rawValue)
+              && languageBefore.body["app_running"] as? Bool == true && languageBefore.body["app_shows"] as? String == shows
+              && !files.fileExists(atPath: languageFile.path), languageBefore.stdout)
+        let languageUnconfirmed = await sift("config", "language", "set", other.rawValue), languageDry = await sift("config", "language", "set", other.rawValue, "--dry-run")
+        let languageWrong = await sift("config", "language", "set", "fr", "--yes"), languageExtra = await sift("config", "language", "nope")
+        func reason(_ outcome: Outcome) -> String? { (outcome.body["error"] as? [String: Any])?["code"] as? String }
+        check("language_set_needs_yes_and_a_known_language", languageUnconfirmed.code == 2 && reason(languageUnconfirmed) == "confirmation_required"
+              && languageUnconfirmed.errorCode == "confirmation_required" && languageUnconfirmed.body["exit"] as? Int == 2
+              && languageDry.code == 0 && languageDry.body["would_change"] as? Bool == true && languageDry.body["language"] as? String == "system"
+              && languageWrong.code == 2 && reason(languageWrong) == "usage" && languageExtra.code == 2 && reason(languageExtra) == "usage"
+              && !files.fileExists(atPath: languageFile.path) && LifecycleLanguage.current == .system,
+              [languageUnconfirmed.stdout, languageDry.stdout, languageWrong.stdout, languageExtra.stdout])
+        let languageSet = await sift("config", "language", "set", other.rawValue, "--yes")
+        let languageFollowed = await wait(6) { languageShown() == other }
+        let languageRead = await sift("config", "language")
+        check("language_set_is_stored_and_the_open_settings_row_follows", languageSet.code == 0 && languageSet.body["changed"] as? Bool == true
+              && languageSet.body["previous"] as? String == "system" && languageSet.body["needs_reopen"] as? Bool == true
+              && languageRead.body["language"] as? String == other.rawValue && languageRead.body["opens_in"] as? String == other.rawValue
+              && languageRead.body["app_shows"] as? String == shows && languageRead.body["needs_reopen"] as? Bool == true && languageFollowed
+              && NSDictionary(contentsOf: languageFile)?[LifecycleLanguage.key] as? [String] == [other.rawValue],
+              [languageSet.stdout, languageRead.stdout, languagePopup?.titleOfSelectedItem ?? "no popup"])
+        // And the other way: the row's own choice is what the next command reads.
+        if let languagePopup, let action = languagePopup.action {
+            languagePopup.selectItem(at: LifecycleLanguage.allCases.firstIndex(of: .english) ?? 0)
+            NSApp.sendAction(action, to: languagePopup.target, from: languagePopup)
+        }
+        let languageFromRow = await sift("config", "language")
+        let languageBack = await sift("config", "language", "set", "system", "--yes"), languageAgain = await sift("config", "language", "set", "system", "--yes")
+        let languageReset = await wait(6) { languageShown() == .system }
+        check("language_row_is_read_by_the_command_and_follow_system_clears_it", languageFromRow.body["language"] as? String == "en"
+              && languageBack.code == 0 && languageBack.body["previous"] as? String == "en" && languageAgain.code == 0 && languageAgain.body["changed"] as? Bool == false
+              && languageReset && LifecycleLanguage.stored == nil, [languageFromRow.stdout, languageBack.stdout, languageAgain.stdout])
+        // A file that cannot be written: no success is claimed. Undone before the next section.
+        _ = await sift("config", "language", "set", "en", "--yes")
+        try? files.setAttributes([.immutable: true], ofItemAtPath: languageFile.path)
+        let languageLocked = await sift("config", "language", "set", "zh-Hans", "--yes")
+        try? files.setAttributes([.immutable: false], ofItemAtPath: languageFile.path)
+        check("language_that_could_not_be_saved_is_reported", languageLocked.code == 1 && reason(languageLocked) == "language_not_saved"
+              && languageLocked.errorCode == "language_not_saved" && languageLocked.body["exit"] as? Int == 1 && languageLocked.stderr.hasPrefix("sift: ")
+              && NSDictionary(contentsOf: languageFile)?[LifecycleLanguage.key] as? [String] == ["en"], languageLocked.stdout)
+        _ = await sift("config", "language", "set", "system", "--yes")
+
         mark("completeness")
         let shortcuts = await sift("shortcuts","list")
         let bind = await sift("shortcuts","set","export","ctrl+shift+F18","--scope","app")
@@ -793,7 +1063,7 @@ final class LifecycleSelfTest {
         _ = await sift("update","options","--auto-check","off","--yes")
         check("update_options_cli_roundtrip",optionsDry.code == 0 && optionsDry.body["dry_run"] as? Bool == true && optionsSet.code == 0 && (optionsRead.body["options"] as? [String:Any])?["intervalHours"] as? Int == 6,[optionsSet.stdout,optionsRead.stdout])
 
-        // Move to Trash as a command: the menu item's own call (FileActions.recycle → NSWorkspace), for real, on files
+        // Move to Trash as a command (FileActions.recycle → NSWorkspace; the windows' ⌘⌫ is WindowTrash), for real, on files
         // this run made on its throwaway volume. Their Trash is that volume's; the owner's Trash is not involved.
         mark("trash")
         if let volume = Self.trashVolume, (try? files.createDirectory(at: volume.appendingPathComponent("folder"), withIntermediateDirectories: true)) != nil {
@@ -813,6 +1083,7 @@ final class LifecycleSelfTest {
             check("trash_moves_the_named_files_like_the_menu_item", moved.code == 0 && moved.body["command"] as? String == "trash" && moved.body["count"] as? Int == 2
                   && rows.map { $0["path"] ?? "" } == [one.path, folder.path] && inVolumeTrash && !there(one) && !there(folder) && there(two) && there(kept),
                   [moved.stdout, moved.stderr])
+            await checkPutBack(rows: rows, file: one, folder: folder, volume: volume)
             // A relative path is the typed one; a symlink is moved itself and its target stays.
             let relative = await launch(self.link, ["trash", "two.txt", "--yes", "--json"], directory: volume)
             let linkMoved = await sift("trash", link.path, "--yes")
@@ -887,31 +1158,43 @@ final class LifecycleSelfTest {
         _ = try? AppLifecycleUI.shared.offscreenSnapshot(to: out.appendingPathComponent("basics-settings.png"))
 
         mark("basics_shortcuts")
+        // ⌘I is Get Info, as in the Finder (owner-standard rule 6, 2026-11-27). Match Case has no default key:
+        // it is reached through its Search menu item (and the Aa button), so the action path goes through that item.
         let items = NSApp.mainMenu?.items.flatMap { $0.submenu?.items ?? [] } ?? []
         let caseItem = items.first { $0.action.map(NSStringFromSelector) == "toggleCase:" }
+        let infoItem = items.first { $0.action.map(NSStringFromSelector) == "showFileInfo:" }
+        let commandI = "34:1048576"
+        func shortcut(_ outcome: Outcome, _ id: String) -> [String: Any]? {
+            (outcome.body["shortcuts"] as? [[String: Any]])?.first { $0["id"] as? String == id }
+        }
+        // The menu's items have no fixed target since 2026-11-27 (bae9c9f): they go down the responder chain of the key
+        // window. This run has no key window (nothing is on screen), so the item's action is handed to what that chain
+        // reaches when the search window is key — its controller (the UI self-test's menu_search_toggleCase checks
+        // that resolution on the real menu).
         let caseBefore = search.caseInsensitiveForTesting
-        let actionSent = caseItem.flatMap { item in item.action.map { NSApp.sendAction($0, to: item.target, from: item) } } ?? false
+        let actionSent = caseItem.flatMap { item in item.action.map { NSApp.sendAction($0, to: item.target ?? search, from: item) } } ?? false
         let caseReadback = await read()
-        check("shortcuts.action_path", actionSent && caseItem?.keyEquivalent == "i" && caseItem?.keyEquivalentModifierMask == .command
+        check("shortcuts.action_path", actionSent && caseItem?.target == nil && caseItem?.keyEquivalent == ""
+              && infoItem?.keyEquivalent == "i" && infoItem?.keyEquivalentModifierMask == .command
               && search.caseInsensitiveForTesting != caseBefore && caseReadback.caseInsensitive == !caseBefore,
-              ["before": caseBefore, "after": search.caseInsensitiveForTesting])
+              ["before": caseBefore, "after": search.caseInsensitiveForTesting, "sent": actionSent,
+               "caseKey": caseItem?.keyEquivalent ?? "missing", "infoKey": infoItem?.keyEquivalent ?? "missing"] as [String: Any])
         let cleared = await sift("shortcuts", "clear", "all"), disabled = await sift("shortcuts", "list")
-        let disabledRow = (disabled.body["shortcuts"] as? [[String: Any]])?.first { $0["id"] as? String == "case" }
-        let disabledMenu = caseItem?.keyEquivalent == ""
+        let disabledMenu = infoItem?.keyEquivalent == ""
         let restored = await sift("shortcuts", "clear", "defaults"), restoredList = await sift("shortcuts", "list")
-        let restoredRow = (restoredList.body["shortcuts"] as? [[String: Any]])?.first { $0["id"] as? String == "case" }
-        check("shortcuts.disable_restore", cleared.code == 0 && disabledRow?["stored"] is NSNull && disabledMenu
-              && restored.code == 0 && restoredRow?["stored"] as? String == "34:1048576" && caseItem?.keyEquivalent == "i",
+        check("shortcuts.disable_restore", cleared.code == 0 && shortcut(disabled, "info")?["stored"] is NSNull && disabledMenu
+              && restored.code == 0 && shortcut(restoredList, "info")?["stored"] as? String == commandI && infoItem?.keyEquivalent == "i"
+              && shortcut(restoredList, "case")?["stored"] is NSNull && caseItem?.keyEquivalent == "",
               [cleared.stdout, disabled.stdout, restoredList.stdout])
         let reserved = await sift("shortcuts", "set", "export", "cmd+a", "--scope", "app")
         let fixed = await sift("shortcuts", "set", "export", "cmd+l", "--scope", "app")
         let bound = await sift("shortcuts", "set", "export", "ctrl+shift+F18", "--scope", "app")
         let duplicate = await sift("shortcuts", "set", "info", "ctrl+shift+F18", "--scope", "app")
         let conflictsRead = await sift("shortcuts", "list")
-        let rows = conflictsRead.body["shortcuts"] as? [[String: Any]] ?? []
+        // The refused duplicate leaves Get Info on its default ⌘I.
         check("shortcuts.conflict_or_reserved_keys", reserved.code != 0 && fixed.code != 0 && bound.code == 0 && duplicate.code != 0
-              && rows.first { $0["id"] as? String == "export" }?["display"] as? String == "⌃⇧F18"
-              && rows.first { $0["id"] as? String == "info" }?["stored"] is NSNull,
+              && shortcut(conflictsRead, "export")?["display"] as? String == "⌃⇧F18"
+              && shortcut(conflictsRead, "info")?["stored"] as? String == commandI,
               [reserved.stdout, fixed.stdout, bound.stdout, duplicate.stdout])
         _ = await sift("shortcuts", "clear", "defaults")
 

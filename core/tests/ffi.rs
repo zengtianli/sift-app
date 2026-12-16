@@ -60,7 +60,7 @@ fn settings_save_through_the_c_abi_is_live_for_the_cli() {
         fs::write(root.join(dir).join(format!("target-{dir}.md")), "x").unwrap();
     }
     fs::write(root.join("skipme/hidden-target.md"), "x").unwrap();
-    Config { root: root.clone(), ignore_paths: vec![], include_paths: vec![], support_dir: support.clone() }
+    Config { root: root.clone(), ignore_paths: vec![], include_paths: vec![], dups_exclude: vec![], support_dir: support.clone() }
         .normalized()
         .save()
         .unwrap();
@@ -94,6 +94,10 @@ fn settings_save_through_the_c_abi_is_live_for_the_cli() {
     let walks = before["walks"].as_u64().unwrap();
     assert_eq!(sift(&support, &["search", "hidden-target"]).0, 0);
 
+    // What `sift dups` leaves alone is not in the window's payload and outlives every Save.
+    let private = root.join("private");
+    let (rc, out) = sift(&support, &["config", "set", "--dups-exclude-add", private.to_str().unwrap()]);
+    assert!(rc == 0 && out.contains("\"reindexing\":false"), "{out}");
     // Settings › Save & Re-index: the JSON the window sends.
     let skip = root.join("skipme");
     let json = serde_json::json!({"root": root, "ignore_paths": [skip], "include_paths": []}).to_string();
@@ -108,6 +112,8 @@ fn settings_save_through_the_c_abi_is_live_for_the_cli() {
     assert!(ignores(&after, &skip));
     assert!(Config::load(&support).unwrap().ignore_paths.contains(&skip));
     assert_eq!(sift(&support, &["search", "hidden-target"]).0, 1);
+
+    assert_eq!(Config::load(&support).unwrap().dups_exclude, vec![private.clone()]);
 
     // Concurrent edits from several agents all land: each is applied to the live
     // settings inside the same lock as the save (no lost update).
@@ -137,6 +143,9 @@ fn settings_save_through_the_c_abi_is_live_for_the_cli() {
     for path in [skip.clone(), root.join("a"), root.join("b"), root.join("c")] {
         assert!(ignores(&shown, &path), "window shows {shown}");
     }
+
+    assert_eq!(shown["dups_exclude"], serde_json::json!([private]));
+    assert_eq!(Config::load(&support).unwrap().dups_exclude, vec![private]);
 
     unsafe { ffi::sift_engine_shutdown(engine) };
     assert_eq!(sift(&support, &["status"]).0, 3);

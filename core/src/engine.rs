@@ -6,10 +6,11 @@
 //! immediately instead of running.
 
 use crate::config::Config;
+use crate::dups::{self, Listing, ResolvedScope};
 use crate::query::SearchOutcome;
-use crate::recovery::{BackgroundPriority, HostLoad, RecoverySchedule, repair_pool, writer_lock};
+use crate::recovery::{BackgroundPriority, HostLoad, RecoverySchedule, Waiting, repair_pool, writer_lock};
 use anyhow::{Context, Result};
-use cardinal_sdk::{EventFlag, EventWatcher, FsEvent};
+use cardinal_sdk::{EventFlag, EventWatcher, FsEvent, current_event_id, last_event_id_before_time};
 use crossbeam_channel::{Receiver, Sender, bounded, never, select, tick, unbounded};
 use search_cache::{
     SearchCache, SearchOptions, SearchQuery, SearchResultNode, SlabIndex,
@@ -129,6 +130,13 @@ pub struct Status {
     pub walks: AtomicU64,
     /// Unix seconds when the last full walk finished (0 = none in this process).
     pub last_walk: AtomicU64,
+    /// The last daily audit walk: when it finished (Unix seconds, 0 = never) and the
+    /// entry count just before and just after the audited index replaced the live one.
+    /// The two differ by ordinary churn; a jump is a loss nothing reported. Kept in
+    /// the support folder (`last-audit`), so it outlives the process.
+    pub audit_at: AtomicU64,
+    pub audit_before: AtomicU64,
+    pub audit_after: AtomicU64,
     pub paused: AtomicBool,
     pub auto_repair: AtomicBool,
     pub auto_snapshot: AtomicBool,
@@ -150,6 +158,12 @@ impl Status {
     fn record_walk(&self) {
         self.walks.fetch_add(1, Ordering::Relaxed);
         self.last_walk.store(unix_now(), Ordering::Relaxed);
+    }
+
+    fn record_audit(&self, at: u64, before: u64, after: u64) {
+        self.audit_at.store(at, Ordering::Relaxed);
+        self.audit_before.store(before, Ordering::Relaxed);
+        self.audit_after.store(after, Ordering::Relaxed);
     }
 }
 
@@ -210,6 +224,9 @@ enum Cmd {
         revision: Option<u64>,
         reply: Sender<Vec<SearchResultNode>>,
     },
+    /// The files `sift dups` may look at, and the paths of some of them (index only).
+    Files { scope: ResolvedScope, reply: Sender<Listing> },
+    Paths { indices: Vec<SlabIndex>, reply: Sender<Vec<PathBuf>> },
     Locate { indices: Vec<SlabIndex>, paths: Vec<PathBuf>, revision: u64, reply: Sender<Vec<usize>> },
     Sort {
         indices: Vec<SlabIndex>,
@@ -265,6 +282,7 @@ impl Engine {
                 query: query.filter(|s| !s.trim().is_empty()).map(crate::query::normalize),
             }, options: SearchOptions { case_insensitive }, sort, descending, offset, limit, reply,
         })?;
+        let _waiting = self.waiting();
         rx.recv()?
     }
     pub fn start(config: Config) -> Arc<Self> {
@@ -346,6 +364,7 @@ impl Engine {
             user_initiated,
             reply,
         })?;
+        let _waiting = self.waiting();
         let (outcome, took, revision) = rx.recv()??;
         Ok(outcome.nodes.is_some().then_some((outcome, took, revision)))
     }
@@ -362,12 +381,32 @@ impl Engine {
         if self.send(Cmd::Nodes { indices, revision, reply }).is_err() {
             return Vec::new();
         }
+        let _waiting = self.waiting();
         rx.recv().unwrap_or_default()
     }
     pub fn locate(&self, indices: Vec<SlabIndex>, paths: Vec<PathBuf>, revision: u64) -> Vec<usize> {
         let (reply, rx) = bounded(1);
         if self.send(Cmd::Locate { indices, paths, revision, reply }).is_err() { return vec![]; }
+        let _waiting = self.waiting();
         rx.recv().unwrap_or_default()
+    }
+
+    /// For `sift dups`: excluded subtrees are left out on the index thread, nothing is
+    /// read from the disk.
+    pub fn list_files(&self, scope: ResolvedScope) -> Result<Listing> {
+        let (reply, rx) = bounded(1);
+        self.send(Cmd::Files { scope, reply })?;
+        let _waiting = self.waiting();
+        Ok(rx.recv()?)
+    }
+
+    /// Paths only (no metadata is fetched). An entry that left the index is left out; a
+    /// slot that was reused meanwhile yields its new path, so callers check paths again.
+    pub fn paths(&self, indices: Vec<SlabIndex>) -> Result<Vec<PathBuf>> {
+        let (reply, rx) = bounded(1);
+        self.send(Cmd::Paths { indices, reply })?;
+        let _waiting = self.waiting();
+        Ok(rx.recv()?)
     }
 
     /// Sorts under the current search token: a newer search cancels it (`None`).
@@ -393,6 +432,7 @@ impl Engine {
             reply,
         })
         .ok()?;
+        let _waiting = self.waiting();
         rx.recv().ok().flatten()
     }
 
@@ -466,6 +506,16 @@ impl Engine {
             .send(cmd)
             .map_err(|_| anyhow::anyhow!("engine stopped"))
     }
+
+    /// Hold while waiting for the index thread's reply (see `Waiting`).
+    fn waiting(&self) -> Waiting {
+        use std::os::unix::thread::JoinHandleExt;
+        // The lock keeps `shutdown` from joining the thread while its handle is read.
+        match self.thread.lock().unwrap().as_ref() {
+            Some(thread) => Waiting::on(thread.as_pthread_t() as usize),
+            None => Waiting::nobody(),
+        }
+    }
 }
 
 fn token(interactive: bool) -> CancellationToken {
@@ -512,10 +562,13 @@ struct Loop {
 struct Repair {
     done: Receiver<Option<SearchCache>>,
     cancel: Arc<AtomicBool>,
+    /// Entries in the index when a daily audit (no loss reported) began; `None` for
+    /// a repair of a known loss.
+    audit: Option<usize>,
 }
 
 impl Repair {
-    fn start(config: Config) -> Self {
+    fn start(config: Config, audit: Option<usize>) -> Self {
         let (tx, done) = bounded(1);
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = cancel.clone();
@@ -528,7 +581,7 @@ impl Repair {
         if let Err(e) = spawned {
             warn!("cannot start background repair: {e}");
         }
-        Self { done, cancel }
+        Self { done, cancel, audit }
     }
 }
 
@@ -543,6 +596,73 @@ pub fn rebuild_marker(config: &Config) -> PathBuf {
     config.support_dir.join("rebuild-required")
 }
 
+/// Unix second of the last completed full walk, next to the index it describes.
+fn walk_stamp(config: &Config) -> PathBuf {
+    config.support_dir.join("last-walk")
+}
+
+fn audit_stamp(config: &Config) -> PathBuf { config.support_dir.join("last-audit") }
+
+/// `at before after`, as `stamp_audit` wrote it.
+fn read_audit(config: &Config) -> Option<(u64, u64, u64)> {
+    let text = std::fs::read_to_string(audit_stamp(config)).ok()?;
+    let mut n = text.split_whitespace().map(|v| v.parse::<u64>().ok());
+    Some((n.next()??, n.next()??, n.next()??))
+}
+
+fn stamp_audit(config: &Config, status: &Status, before: u64, after: u64) {
+    let at = unix_now();
+    status.record_audit(at, before, after);
+    if std::env::var_os("SIFT_READONLY").is_some() { return; }
+    if let Err(e) = std::fs::write(audit_stamp(config), format!("{at} {before} {after}\n")) {
+        warn!("cannot record the audit: {e}");
+    }
+}
+
+fn stamp_walk(config: &Config) {
+    if std::env::var_os("SIFT_READONLY").is_some() { return; }
+    if let Err(e) = std::fs::write(walk_stamp(config), format!("{}\n", unix_now())) {
+        warn!("cannot record the walk time: {e}");
+    }
+}
+
+/// Why FSEvents cannot replay from a saved index's event ID, when it cannot.
+///
+/// Event IDs count within one stored history. After a power cut fseventsd discards
+/// that history and counts from the start again (macOS 27, 2026-12-09: 11 of 12
+/// restarts in a week on a Mac that runs off a power bank). A stream opened at an
+/// ID from the old history reports HistoryDone at once and replays nothing, so
+/// everything changed between the last snapshot and the power cut stayed out of
+/// the index with nothing reported: 19% of the files created that week. The ID
+/// only ever moved up, so it also stayed at the old history's value for good and a
+/// later delivery loss "replayed" from there, recovering nothing either.
+///
+/// `watermark` is the snapshot's event ID, `current` the system's newest, and
+/// `before_saved` the newest ID the history holds from before the snapshot was
+/// written (`None` when the volume keeps no history that can be asked).
+fn history_gap(watermark: u64, current: u64, before_saved: Option<u64>) -> Option<String> {
+    if watermark > current {
+        Some(format!("snapshot event id {watermark} is ahead of the system's {current}"))
+    } else if watermark > 0 && before_saved == Some(0) {
+        Some(format!("the system's event history starts after the snapshot was saved (snapshot event id {watermark}, system {current})"))
+    } else {
+        None
+    }
+}
+
+fn snapshot_history_gap(config: &Config, cache: &mut SearchCache) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    // A verification run answers from a frozen snapshot on purpose and repairs nothing.
+    if std::env::var_os("SIFT_READONLY").is_some() { return None; }
+    let before_saved = (|| {
+        let dev = std::fs::metadata(&config.root).ok()?.dev() as i32;
+        let saved = std::fs::metadata(config.db_path()).ok()?.mtime();
+        // A volume that answers 0 for this very moment keeps no history to ask.
+        (last_event_id_before_time(dev, unix_now() as i64) > 0).then(|| last_event_id_before_time(dev, saved))
+    })();
+    history_gap(cache.last_event_id(), current_event_id(), before_saved)
+}
+
 fn requires_rebuild(event: &FsEvent, root: &std::path::Path) -> bool {
     event.flag.intersects(EventFlag::UserDropped | EventFlag::KernelDropped | EventFlag::EventIdsWrapped)
         || event.should_rescan(root)
@@ -551,7 +671,15 @@ fn requires_rebuild(event: &FsEvent, root: &std::path::Path) -> bool {
 fn run(config: Config, rx: Receiver<Cmd>, status: Arc<Status>, settings: Arc<Mutex<Config>>) {
     status.rebuild_required.store(rebuild_marker(&config).exists(), Ordering::Relaxed);
     *status.rebuild_reason.lock().unwrap() = std::fs::read_to_string(rebuild_marker(&config)).unwrap_or_default();
-    let cache = load_or_walk(&config, &status);
+    let (cache, history_gap) = load_or_walk(&config, &status);
+    if let Some((at, before, after)) = read_audit(&config) { status.record_audit(at, before, after); }
+    // A walk at launch is the newest there is; a loaded snapshot says when its was.
+    let last_walk = if history_gap.is_none() && status.walks.load(Ordering::Relaxed) > 0 {
+        stamp_walk(&config);
+        unix_now()
+    } else {
+        std::fs::read_to_string(walk_stamp(&config)).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0)
+    };
     let mut state = Loop {
         watcher: EventWatcher::noop(),
         cache,
@@ -571,7 +699,12 @@ fn run(config: Config, rx: Receiver<Cmd>, status: Arc<Status>, settings: Arc<Mut
         repair: None,
         host: HostLoad::default(),
     };
+    if !state.cache.is_noop() { state.recovery.audit_from(last_walk); }
+    if let Some(gap) = history_gap { state.history_restarted(gap); }
     state.start_watcher();
+    // An index already known to be incomplete is repaired from the first second,
+    // not from the first housekeeping tick.
+    state.maybe_recover();
     let ticker = tick(TICK);
 
     loop {
@@ -604,7 +737,8 @@ fn run(config: Config, rx: Receiver<Cmd>, status: Arc<Status>, settings: Arc<Mut
     state.status.set_state(EngineState::Stopped);
 }
 
-fn load_or_walk(config: &Config, status: &Status) -> SearchCache {
+/// The index, and why FSEvents cannot bring a loaded one up to date (`history_gap`).
+fn load_or_walk(config: &Config, status: &Status) -> (SearchCache, Option<String>) {
     status.set_state(EngineState::Loading);
     let started = Instant::now();
     match SearchCache::try_read_persistent_cache(
@@ -614,14 +748,15 @@ fn load_or_walk(config: &Config, status: &Status) -> SearchCache {
         &config.include_paths,
         &QUIT,
     ) {
-        Ok(cache) => {
+        Ok(mut cache) => {
             info!(
                 "loaded snapshot: {} nodes in {:?}",
                 cache.get_total_files(),
                 started.elapsed()
             );
             status.files.store(cache.get_total_files(), Ordering::Relaxed);
-            cache
+            let gap = snapshot_history_gap(config, &mut cache);
+            (cache, gap)
         }
         Err(e) => {
             info!("no usable snapshot ({e:#}); walking {:?}", config.root);
@@ -635,7 +770,7 @@ fn load_or_walk(config: &Config, status: &Status) -> SearchCache {
             });
             // A fresh walk has never been saved.
             status.dirty.store(!cache.is_noop(), Ordering::Relaxed);
-            cache
+            (cache, None)
         }
     }
 }
@@ -708,6 +843,32 @@ impl Loop {
         }
     }
 
+    /// The loaded snapshot is older than the system's event history (`history_gap`):
+    /// nothing can replay what changed in between, so the disk is walked again in the
+    /// background, at once, while searches keep answering from the snapshot. The
+    /// event ID drops to the system's so live events move it again and a delivery
+    /// loss has a real place to replay from.
+    fn history_restarted(&mut self, gap: String) { self.walk_at_once("history_restarted", gap) }
+
+    /// Walk the disk again now, in the background, and name why in `rebuild.log`:
+    /// `history_restarted` when the index holds an event ID the system no longer knows,
+    /// `loss_behind` when a loss in the current history cannot be replayed.
+    fn walk_at_once(&mut self, kind: &str, gap: String) {
+        self.cache.rewind_last_event_id(current_event_id());
+        let reason = format!("{kind}: {gap}; at={}", unix_now());
+        warn!("FSEvents history cannot bring the index up to date: {reason}");
+        self.log_rebuild(&reason);
+        *self.status.rebuild_reason.lock().unwrap() = reason;
+        self.require_rebuild();
+        self.recovery.hurry();
+    }
+
+    /// A full walk of this index just completed.
+    fn walked(&mut self) {
+        stamp_walk(&self.config);
+        self.recovery.walked(unix_now());
+    }
+
     /// FSEvents reports `UserDropped` when events did not reach this process in time
     /// (its delivery buffer overflowed under load); fseventsd's on-disk history still
     /// holds them. Replaying from the last clean event ID recovers them in seconds,
@@ -723,6 +884,21 @@ impl Loop {
     }
 
     fn loss_id(&self, rebuild: &[FsEvent]) -> u64 { rebuild.iter().map(|e| e.id).max().unwrap_or(0) }
+
+    /// A replay starts at the last ID applied and so recovers what was dropped after it.
+    /// A loss numbered below that point is outside what such a replay covers. Two cases,
+    /// told apart in `apply_events` by the system's current ID, both answered by walking:
+    /// the index carries a watermark from a history the system has thrown away (a stream
+    /// opened there ends at once with nothing replayed: 81 of the 84 "replays" logged
+    /// between 2026-11-28 and 12-09 were this, each dropping the changes it was meant to
+    /// recover); or, rarely and under heavy load, a loss in the current history carries
+    /// an ID a little below events already applied (seen once, about 1,000 behind, on
+    /// 2026-12-10), and where the dropped events begin is then unknown.
+    /// Root changes carry no ID and say nothing either way.
+    fn replay_point_is_stale(&self, rebuild: &[FsEvent]) -> bool {
+        let loss = self.loss_id(rebuild);
+        loss > 0 && self.last_clean_id > loss && !self.status.rebuild_required.load(Ordering::Relaxed)
+    }
 
     fn replay_after_delivery_loss(&mut self, rebuild: &[FsEvent], incremental: Vec<FsEvent>) {
         let resume = self.last_clean_id;
@@ -834,6 +1010,13 @@ impl Loop {
                 let rows = if revision.is_none_or(|r| r == current) { self.cache.expand_file_nodes(&indices) } else { vec![] };
                 let _ = reply.send(rows);
             }
+            Cmd::Files { scope, reply } => {
+                self.last_activity = Instant::now();
+                let _ = reply.send(dups::list(&self.cache, &scope));
+            }
+            Cmd::Paths { indices, reply } => {
+                let _ = reply.send(indices.iter().filter_map(|&index| self.cache.node_path(index)).collect());
+            }
             Cmd::Locate { indices, paths, revision, reply } => {
                 if self.status.index_revision.load(Ordering::Relaxed) != revision { let _ = reply.send(vec![]); return None; }
                 let names: std::collections::HashSet<_> = paths.iter().filter_map(|p| p.file_name().and_then(|n| n.to_str())).collect();
@@ -875,7 +1058,9 @@ impl Loop {
                 }
             }
             Cmd::Reconfigure(config) => {
-                if config != self.config {
+                if config.same_index(&self.config) {
+                    self.config = config;
+                } else {
                     self.watcher = EventWatcher::noop();
                     let previous = std::mem::replace(&mut self.config, config);
                     if !self.rescan() {
@@ -883,7 +1068,9 @@ impl Loop {
                         // Report what the index is built with again, unless a newer
                         // change is already queued behind this one.
                         let mut settings = self.settings.lock().unwrap();
-                        if *settings == failed {
+                        if settings.same_index(&failed) {
+                            // Not part of the index: it may have been edited since this walk began.
+                            self.config.dups_exclude = settings.dups_exclude.clone();
                             *settings = self.config.clone();
                             if let Err(e) = self.config.save() {
                                 *self.status.configuration_error.lock().unwrap() = format!("扫描未完成，原范围已恢复，但配置回滚写入失败：{e:#}");
@@ -919,11 +1106,24 @@ impl Loop {
         let (rebuild, incremental): (Vec<_>, Vec<_>) = events.into_iter()
             .partition(|e| requires_rebuild(e, &self.config.root));
         let lost = !rebuild.is_empty();
-        if lost && self.can_replay(&rebuild) {
+        let stale = lost && self.replay_point_is_stale(&rebuild);
+        if lost && !stale && self.can_replay(&rebuild) {
             self.replay_after_delivery_loss(&rebuild, incremental);
             return;
         }
-        if lost {
+        if stale {
+            self.pending_rebuild_commit = false;
+            self.status.history_losses.fetch_add(1, Ordering::Relaxed);
+            let (point, loss, system) = (self.last_clean_id, self.loss_id(&rebuild), current_event_id());
+            let _ = self.cache.handle_fs_events(rebuild);
+            if point > system {
+                self.history_restarted(format!("the replay point {point} is past the loss at event id {loss}"));
+            } else {
+                self.walk_at_once("loss_behind", format!(
+                    "the loss at event id {loss} is numbered below the replay point {point}, in the same history (system at {system})"));
+            }
+            self.last_clean_id = self.cache.last_event_id();
+        } else if lost {
             self.pending_rebuild_commit = false;
             let reason = rebuild.iter().map(|e|
                 format!("flags={:?}; at_root={}; ancestor_of_root={}; id={}; stream_since={}@{}; at={}", e.flag,
@@ -971,6 +1171,7 @@ impl Loop {
         self.watcher = EventWatcher::noop();
         if let Some(cache) = walk(&self.config, &self.status) {
             self.accept_rebuilt_cache(cache);
+            self.walked();
             self.start_watcher();
             true
         } else {
@@ -1026,28 +1227,46 @@ impl Loop {
         if QUIT.load(Ordering::Relaxed) || std::env::var_os("SIFT_READONLY").is_some()
             || self.status.paused.load(Ordering::Relaxed) || !self.status.auto_repair.load(Ordering::Relaxed)
             || self.pending_rebuild_commit || self.repair.is_some() { return; }
-        if self.recovery.due(Instant::now(), self.status.rebuild_required.load(Ordering::Relaxed), host_busy) {
+        let required = self.status.rebuild_required.load(Ordering::Relaxed);
+        if self.recovery.due(Instant::now(), required, host_busy) {
             info!("repairing lost filesystem history on background threads");
             self.recovery.attempted(Instant::now());
             self.status.repairing.store(true, Ordering::Relaxed);
-            self.repair = Some(Repair::start(self.config.clone()));
+            self.repair = Some(Repair::start(self.config.clone(), None));
+        } else if !required && !self.cache.is_noop() && self.recovery.audit_due(Instant::now(), unix_now(), host_busy) {
+            // Same walk as a repair, with no loss reported and nothing shown: the
+            // index answers as before and is replaced when the walk is done.
+            info!("daily audit: walking the disk on background threads");
+            self.recovery.attempted(Instant::now());
+            self.repair = Some(Repair::start(self.config.clone(), Some(self.cache.get_total_files())));
         }
     }
 
     /// Swaps in a finished repair, then catches up from the event ID its walk started
     /// at; the marker clears only after HistoryDone without new loss (see apply_events).
     fn finish_repair(&mut self, cache: Option<SearchCache>) {
+        let audit = self.repair.as_ref().and_then(|r| r.audit);
         self.cancel_repair();
         let Some(cache) = cache.filter(|_| !QUIT.load(Ordering::Relaxed)) else {
-            if !QUIT.load(Ordering::Relaxed) {
+            // An audit that did not finish is not a failure to show: nothing was
+            // known to be missing, and it comes round again in an hour.
+            if !QUIT.load(Ordering::Relaxed) && audit.is_none() {
                 self.status.repair_failed.store(true, Ordering::Relaxed);
                 warn!("background repair did not finish; it will be retried");
             }
             return;
         };
+        if let Some(before) = audit {
+            // The count moves with ordinary churn during the walk; a jump is a loss
+            // nothing reported. Kept so that can be read back later.
+            let after = cache.get_total_files();
+            self.log_rebuild(&format!("audit entries {before} -> {after}"));
+            stamp_audit(&self.config, &self.status, before as u64, after as u64);
+        }
         self.watcher = EventWatcher::noop();
         self.accept_rebuilt_cache(cache);
         self.status.record_walk();
+        self.walked();
         self.start_watcher();
     }
 
@@ -1250,7 +1469,7 @@ mod rebuild_tests {
         let dir = std::env::temp_dir().join(format!("sift-rebuild-test-{}", std::process::id()));
         let root = dir.join("files");
         std::fs::create_dir_all(&root).unwrap();
-        let config = Config { root: root.clone(), ignore_paths: vec![], include_paths: vec![], support_dir: dir.clone() };
+        let config = Config { root: root.clone(), ignore_paths: vec![], include_paths: vec![], dups_exclude: vec![], support_dir: dir.clone() };
         let mut cache = SearchCache::walk_fs(&root);
         cache.flush_snapshot_to_file(&config.db_path()).unwrap();
         let original = std::fs::read(config.db_path()).unwrap();
@@ -1304,7 +1523,7 @@ mod rebuild_tests {
         let root = dir.join("files");
         std::fs::create_dir_all(root.join("sub")).unwrap();
         std::fs::write(root.join("sub/kept.txt"), "x").unwrap();
-        let config = Config { root: root.clone(), ignore_paths: vec![], include_paths: vec![], support_dir: dir.clone() };
+        let config = Config { root: root.clone(), ignore_paths: vec![], include_paths: vec![], dups_exclude: vec![], support_dir: dir.clone() };
         let status = Arc::new(Status::default());
         let mut state = Loop { config: config.clone(), settings: Arc::new(Mutex::new(config.clone())),
             cache: SearchCache::walk_fs(&root), watcher: EventWatcher::noop(),
@@ -1359,11 +1578,170 @@ mod rebuild_tests {
     }
 
     #[test]
+    fn a_snapshot_older_than_the_event_history_is_walked_again_at_once() {
+        // The 2026-12-09 case: saved at 26108497, the system counting from 0 again.
+        assert!(history_gap(26_108_497, 472_484, Some(0)).is_some());
+        assert!(history_gap(26_108_497, 472_484, None).is_some());
+        // The new count has passed the saved ID, but nothing in the history is as
+        // old as the snapshot.
+        assert!(history_gap(100, 472_484, Some(0)).is_some());
+        // One continuous history: replay as before.
+        assert!(history_gap(400_000, 472_484, Some(399_000)).is_none());
+        assert!(history_gap(472_484, 472_484, Some(472_000)).is_none());
+        // A volume without a history to ask, and an index that never saw an event.
+        assert!(history_gap(400_000, 472_484, None).is_none());
+        assert!(history_gap(0, 472_484, Some(0)).is_none());
+
+        let dir = std::env::temp_dir().join(format!("sift-history-restart-test-{}", std::process::id()));
+        let root = dir.join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let config = Config { root: root.clone(), ignore_paths: vec![], include_paths: vec![], dups_exclude: vec![], support_dir: dir.clone() };
+        let mut cache = SearchCache::walk_fs(&root);
+        // A snapshot from the old history: its event ID is ahead of anything the
+        // system will hand out for a long time.
+        let stale = current_event_id() + 25_000_000;
+        cache.handle_fs_events(vec![FsEvent { path: root.join("gone"), flag: EventFlag::ItemCreated, id: stale }]).unwrap();
+        cache.flush_snapshot_to_file(&config.db_path()).unwrap();
+        let status = Arc::new(Status::default());
+        let (cache, gap) = load_or_walk(&config, &status);
+        assert!(gap.as_ref().is_some_and(|g| g.contains(&stale.to_string())), "{gap:?}");
+        let settings = Arc::new(Mutex::new(config.clone()));
+        let mut state = Loop { config, settings, cache, watcher: EventWatcher::noop(), status: status.clone(),
+            history_done: false, last_activity: Instant::now(), last_flush: None,
+            recovery: RecoverySchedule::default(), pending_rebuild_commit: false, watcher_since: (0, 0), last_clean_id: 0, replays: 0, episode_replays: 0, last_loss_id: 0,
+            repair: None, host: HostLoad::default() };
+        state.history_restarted(gap.unwrap());
+        // Shown, kept across a restart, logged with its cause, and not saved over.
+        assert!(status.rebuild_required.load(Ordering::Relaxed) && rebuild_marker(&state.config).exists());
+        assert!(std::fs::read_to_string(dir.join("rebuild.log")).unwrap().contains("history_restarted"));
+        assert!(state.flush_now_if_dirty().is_err());
+        // The event ID is the system's again, so live events advance it.
+        let now = state.cache.last_event_id();
+        assert!(now <= current_event_id());
+        state.start_watcher();
+        assert_eq!((state.watcher_since.0, state.last_clean_id), (now, now));
+        state.watcher = EventWatcher::noop();
+        // The repair does not wait for a quiet Mac: logging in is when this is found.
+        assert!(state.recovery.due(Instant::now(), true, Some(0.99)));
+        // A file made before the power cut, never reported: the repair walk finds it.
+        let missed = root.join("made-before-the-power-cut.txt");
+        std::fs::write(&missed, "x").unwrap();
+        let rebuilt = walk_counting(&state.config, None, &AtomicBool::new(false)).unwrap();
+        state.repair = Some(Repair::start(state.config.clone(), None));
+        state.finish_repair(Some(rebuilt));
+        state.watcher = EventWatcher::noop();
+        let found = crate::query::search(&mut state.cache, SearchQuery { directory_query: None, query: Some("made-before-the-power-cut".into()) }, SearchOptions::default(), CancellationToken::noop()).unwrap();
+        assert_eq!(found.nodes.unwrap().len(), 1);
+        assert!(std::fs::read_to_string(walk_stamp(&state.config)).unwrap().trim().parse::<u64>().is_ok());
+        // The marker goes once the new index has caught up and is on disk.
+        let caught_up = state.cache.last_event_id();
+        state.apply_events(vec![FsEvent { path: root.clone(), flag: EventFlag::HistoryDone, id: caught_up }]);
+        assert!(!status.rebuild_required.load(Ordering::Relaxed) && !rebuild_marker(&state.config).exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_last_audit_is_kept_for_status_across_restarts() {
+        let dir = std::env::temp_dir().join(format!("sift-audit-stamp-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = Config { root: dir.clone(), ignore_paths: vec![], include_paths: vec![], dups_exclude: vec![], support_dir: dir.clone() };
+        assert_eq!(read_audit(&config), None, "no audit has run");
+        let status = Status::default();
+        stamp_audit(&config, &status, 6_142_763, 6_142_766);
+        let at = status.audit_at.load(Ordering::Relaxed);
+        assert!(at > 0);
+        assert_eq!((status.audit_before.load(Ordering::Relaxed), status.audit_after.load(Ordering::Relaxed)), (6_142_763, 6_142_766));
+        // The next process reads the same three numbers back.
+        assert_eq!(read_audit(&config), Some((at, 6_142_763, 6_142_766)));
+        std::fs::write(audit_stamp(&config), "not numbers").unwrap();
+        assert_eq!(read_audit(&config), None, "a damaged file is no audit, not a crash");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_loss_a_little_behind_in_the_same_history_is_walked_and_not_called_a_restart() {
+        let dir = std::env::temp_dir().join(format!("sift-loss-behind-test-{}", std::process::id()));
+        let root = dir.join("files");
+        std::fs::create_dir_all(&root).unwrap();
+        let config = Config { root: root.clone(), ignore_paths: vec![], include_paths: vec![], dups_exclude: vec![], support_dir: dir.clone() };
+        let status = Arc::new(Status::default());
+        let mut state = Loop { config: config.clone(), settings: Arc::new(Mutex::new(config)),
+            cache: SearchCache::walk_fs(&root), watcher: EventWatcher::noop(),
+            status: status.clone(), history_done: true, last_activity: Instant::now(), last_flush: None,
+            recovery: RecoverySchedule::default(), pending_rebuild_commit: false, watcher_since: (0, 0), last_clean_id: 0, replays: 0, episode_replays: 0, last_loss_id: 0,
+            repair: None, host: HostLoad::default() };
+        let first = root.join("first.txt");
+        std::fs::write(&first, "1").unwrap();
+        let applied = state.cache.last_event_id().max(2_000);
+        state.apply_events(vec![FsEvent { path: first.clone(), flag: EventFlag::ItemCreated | EventFlag::ItemIsFile, id: applied }]);
+        assert_eq!(state.last_clean_id, applied);
+        assert!(applied <= current_event_id(), "an ID the system's current history has handed out");
+
+        state.apply_events(vec![FsEvent { path: root.clone(), flag: EventFlag::MustScanSubDirs | EventFlag::UserDropped, id: applied - 1_000 }]);
+        assert_eq!(status.history_replays.load(Ordering::Relaxed), 0, "a replay from the applied ID would not reach back to the loss");
+        assert!(status.rebuild_required.load(Ordering::Relaxed));
+        let log = std::fs::read_to_string(dir.join("rebuild.log")).unwrap();
+        assert!(log.contains("loss_behind: the loss at event id") && !log.contains("history_restarted"), "{log}");
+        assert!(state.recovery.due(Instant::now(), true, Some(1.0)), "does not wait for a quiet Mac");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_loss_numbered_below_the_replay_point_is_walked_not_replayed() {
+        let dir = std::env::temp_dir().join(format!("sift-stale-replay-test-{}", std::process::id()));
+        let root = dir.join("files");
+        std::fs::create_dir_all(&root).unwrap();
+        let config = Config { root: root.clone(), ignore_paths: vec![], include_paths: vec![], dups_exclude: vec![], support_dir: dir.clone() };
+        let status = Arc::new(Status::default());
+        let mut state = Loop { config: config.clone(), settings: Arc::new(Mutex::new(config)),
+            cache: SearchCache::walk_fs(&root), watcher: EventWatcher::noop(),
+            status: status.clone(), history_done: true, last_activity: Instant::now(), last_flush: None,
+            recovery: RecoverySchedule::default(), pending_rebuild_commit: false, watcher_since: (0, 0), last_clean_id: 0, replays: 0, episode_replays: 0, last_loss_id: 0,
+            repair: None, host: HostLoad::default() };
+        // The index carries an event ID from a history the system has since thrown
+        // away: far above anything the current one will hand out.
+        let stale = current_event_id() + 100_000_000;
+        let first = root.join("first.txt");
+        std::fs::write(&first, "1").unwrap();
+        state.apply_events(vec![FsEvent { path: first.clone(), flag: EventFlag::ItemCreated | EventFlag::ItemIsFile, id: stale }]);
+        assert_eq!(state.last_clean_id, stale);
+
+        // A delivery loss arrives numbered in the current history, below that point.
+        let second = root.join("second.txt");
+        std::fs::write(&second, "2").unwrap();
+        let loss = current_event_id();
+        state.apply_events(vec![
+            FsEvent { path: root.clone(), flag: EventFlag::MustScanSubDirs | EventFlag::UserDropped, id: loss },
+            FsEvent { path: second.clone(), flag: EventFlag::ItemCreated | EventFlag::ItemIsFile, id: loss + 1 },
+        ]);
+        // No replay from an ID the system does not know: the disk is to be walked,
+        // now, and the watermark is back in the current history.
+        assert_eq!(status.history_replays.load(Ordering::Relaxed), 0);
+        assert_eq!(status.history_losses.load(Ordering::Relaxed), 1);
+        assert!(status.rebuild_required.load(Ordering::Relaxed));
+        assert!(rebuild_marker(&state.config).exists());
+        assert!(state.cache.last_event_id() < stale);
+        // Taken at the loss, before the rest of its batch (here `loss + 1`) moves the index on.
+        assert!((loss..=state.cache.last_event_id()).contains(&state.last_clean_id), "the next replay starts at the loss, inside the current history");
+        assert!(state.cache.node_index_for_path(&second).is_some(), "the batch's own changes are kept");
+        let log = std::fs::read_to_string(dir.join("rebuild.log")).unwrap();
+        assert!(log.contains("history_restarted: the replay point") && !log.contains("replay 1 from="), "{log}");
+        assert!(state.recovery.due(Instant::now(), true, Some(1.0)), "does not wait for a quiet Mac");
+
+        // More losses before the walk lands add no lines and start no replay.
+        state.apply_events(vec![FsEvent { path: root.clone(), flag: EventFlag::MustScanSubDirs | EventFlag::UserDropped, id: loss + 5 }]);
+        assert_eq!(status.history_replays.load(Ordering::Relaxed), 0);
+        assert_eq!(std::fs::read_to_string(dir.join("rebuild.log")).unwrap().lines().count(), 1);
+        drop(state);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn delivery_loss_replays_history_and_falls_back_to_repair_when_the_history_has_the_gap() {
         let dir = std::env::temp_dir().join(format!("sift-replay-test-{}", std::process::id()));
         let root = dir.join("files");
         std::fs::create_dir_all(&root).unwrap();
-        let config = Config { root: root.clone(), ignore_paths: vec![], include_paths: vec![], support_dir: dir.clone() };
+        let config = Config { root: root.clone(), ignore_paths: vec![], include_paths: vec![], dups_exclude: vec![], support_dir: dir.clone() };
         let status = Arc::new(Status::default());
         let mut state = Loop { config: config.clone(), settings: Arc::new(Mutex::new(config)),
             cache: SearchCache::walk_fs(&root), watcher: EventWatcher::noop(),
@@ -1427,7 +1805,7 @@ mod rebuild_tests {
         let dir = std::env::temp_dir().join(format!("sift-kernel-loss-{}", std::process::id()));
         let root = dir.join("files");
         std::fs::create_dir_all(&root).unwrap();
-        let config = Config { root: root.clone(), ignore_paths: vec![], include_paths: vec![], support_dir: dir.clone() };
+        let config = Config { root: root.clone(), ignore_paths: vec![], include_paths: vec![], dups_exclude: vec![], support_dir: dir.clone() };
         let status = Arc::new(Status::default());
         let mut state = Loop { config: config.clone(), settings: Arc::new(Mutex::new(config)),
             cache: SearchCache::walk_fs(&root), watcher: EventWatcher::noop(),

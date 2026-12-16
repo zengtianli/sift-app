@@ -26,6 +26,18 @@ struct AppRelease {
         if versions != .orderedSame { return versions == .orderedDescending }
         return AppVersion.compare(self.build, build) == .orderedDescending
     }
+
+    /// A GitHub tag vX.Y.Z and an App Store lookup name only a version (build "0"). At the same version such a release is
+    /// the one installed, not older than it (MacKit 2026-11-18: GitHub v0.3.7 read back as "0.3.7 (0)", every copy of
+    /// 0.3.7 was told it was ahead of the channel).
+    var knowsBuild: Bool { !build.isEmpty && AppVersion.compare(build, "0") != .orderedSame }
+    var label: String { knowsBuild ? "\(version) (\(build))" : version }
+
+    func isOlder(than version: String, build: String) -> Bool {
+        let versions = AppVersion.compare(self.version, version)
+        if versions != .orderedSame { return versions == .orderedAscending }
+        return knowsBuild && AppVersion.compare(self.build, build) == .orderedAscending
+    }
 }
 
 enum AppVersion {
@@ -50,8 +62,10 @@ enum AppVersion {
 
 struct AppUpdateError: LocalizedError {
     let message: String
+    /// The system's own words when `message` restates a system error (kept for the command's JSON, not shown).
+    var detail: String? = nil
     var errorDescription: String? { message }
-    init(_ message: String) { self.message = message }
+    init(_ message: String, detail: String? = nil) { self.message = message; self.detail = detail }
 }
 
 struct AppUpdateOptions: Codable {
@@ -80,20 +94,47 @@ struct AppUpdateOptions: Codable {
 /// Only appUpdateOptions is portable; local timestamps and staged packages stay per Mac.
 enum AppUpdatePreferences {
     /// Isolated runs (APP_LIFECYCLE_SUPPORT_DIR, set by acceptance, fixtures and tests) never touch the product's real domain:
-    /// they read and write a domain derived from that directory, so every process of one run agrees and nothing leaks out.
+    /// they read and write a preferences file inside that directory (`shared-update.plist`; a domain named by an absolute
+    /// path is that file), so every process of one run agrees and the file goes when the run's directory is deleted.
+    /// Nothing is left in ~/Library/Preferences. Until 2026-11-24 this was `test.tianli.shared-update.<hash of the path>`
+    /// there: no caller could name it to delete it, and a deleted domain came back as an empty file (700+ piled up).
+    /// Reading creates nothing; the first write creates the directory. A directory that cannot be written keeps nothing.
     static func isolatedDomain(_ environment:[String:String] = ProcessInfo.processInfo.environment) -> String? {
         guard let root = environment["APP_LIFECYCLE_SUPPORT_DIR"],!root.isEmpty else { return nil }
-        var hash:UInt64 = 0xcbf29ce484222325
-        for byte in URL(fileURLWithPath:root).resolvingSymlinksInPath().path.utf8 { hash = (hash ^ UInt64(byte)) &* 0x100000001b3 }
-        return "test.tianli.shared-update." + String(hash,radix:16)
+        return URL(fileURLWithPath:root,isDirectory:true).resolvingSymlinksInPath().appendingPathComponent("shared-update").path
     }
+    /// The app's own domain (or the named product's). In an isolated run read and write through `value`/`set`, not through
+    /// this object: a UserDefaults suite named by a file path answers, for the rest of the process, what the file held when
+    /// this process first read it (its own later writes and other processes' included; the file on disk is right).
     static func defaults(_ bundleID:String) -> UserDefaults {
         if let isolated = isolatedDomain() { return UserDefaults(suiteName:isolated) ?? UserDefaults(suiteName:"test.tianli.shared-update") ?? .standard }
         if bundleID == Bundle.main.bundleIdentifier { return .standard }
         return UserDefaults(suiteName:bundleID.isEmpty ? "test.tianli.shared-update" : bundleID) ?? .standard
     }
+    /// One key of the update preferences, as stored now. An isolated run reads its file through CFPreferences (current user,
+    /// any host), as LifecycleLanguage does: that read sees this process's own writes and other processes' at once. Through
+    /// `UserDefaults(suiteName: <path>)` a save's own answer was the value from before it (Atrium, WeChatUnrevoke 2026-11-27).
+    static func value(_ key:String,_ bundleID:String) -> Any? {
+        guard let isolated = isolatedDomain() else { return defaults(bundleID).object(forKey:key) }
+        return CFPreferencesCopyValue(key as CFString,isolated as CFString,kCFPreferencesCurrentUser,kCFPreferencesAnyHost)
+    }
+    /// Stores (nil removes) one key and writes it out; false when the preferences system did not take the write.
+    @discardableResult
+    static func set(_ newValue:Any?,_ key:String,_ bundleID:String) -> Bool {
+        guard let isolated = isolatedDomain() else {
+            let store = defaults(bundleID)
+            if let newValue { store.set(newValue,forKey:key) } else { store.removeObject(forKey:key) }
+            return store.synchronize()
+        }
+        // Removing a key that is not there changes nothing: write nothing. Synchronizing anyway creates shared-update.plist,
+        // so an app's settings reconcile (AppConfiguration removing an absent appUpdateOptions) left a file behind on a mere
+        // `config status` (Sift lifecycle self-test status_writes_nothing, 2026-11-28).
+        if newValue == nil, value(key,bundleID) == nil { return true }
+        CFPreferencesSetValue(key as CFString,newValue.map{$0 as AnyObject as CFPropertyList},isolated as CFString,kCFPreferencesCurrentUser,kCFPreferencesAnyHost)
+        return CFPreferencesSynchronize(isolated as CFString,kCFPreferencesCurrentUser,kCFPreferencesAnyHost)
+    }
     static func options(_ bundleID:String) -> AppUpdateOptions {
-        guard let value = defaults(bundleID).dictionary(forKey:"appUpdateOptions"),
+        guard let value = value("appUpdateOptions",bundleID) as? [String:Any],
               let data = try? JSONSerialization.data(withJSONObject:value),let result = try? JSONDecoder().decode(AppUpdateOptions.self,from:data) else { return AppUpdateOptions() }
         guard (try? validate(result)) != nil else { return AppUpdateOptions() };return result
     }
@@ -105,9 +146,8 @@ enum AppUpdatePreferences {
         try validate(options)
         let data = try JSONEncoder().encode(options)
         let value = try JSONSerialization.jsonObject(with:data)
-        let store = defaults(bundleID)
-        if self.options(bundleID).channel != options.channel { store.removeObject(forKey:"appUpdateState") }
-        store.set(value,forKey:"appUpdateOptions");store.synchronize()
+        if self.options(bundleID).channel != options.channel { set(nil,"appUpdateState",bundleID) }
+        guard set(value,"appUpdateOptions",bundleID) else { throw AppUpdateError("更新选项没有存上") }
         #if os(macOS)
         DistributedNotificationCenter.default().postNotificationName(Notification.Name("cyou.tianli.update-options." + bundleID),object:nil,userInfo:nil,deliverImmediately:true)
         #endif
@@ -126,23 +166,23 @@ enum AppUpdatePreferences {
     }
     static func record(_ bundleID:String,_ result:Result<AppRelease,Error>,source:AppUpdateSource) {
         guard describe(self.source(source,bundleID)) == describe(source) else { return }
-        let store = defaults(bundleID);var state = store.dictionary(forKey:"appUpdateState") ?? [:]
+        var state = value("appUpdateState",bundleID) as? [String:Any] ?? [:]
         state["last_attempt_at"] = Date().timeIntervalSince1970
         switch result {
         case .success(let release):state["last_success_at"] = Date().timeIntervalSince1970;state["last_error"] = "";state["latest_version"] = release.version;state["latest_build"] = release.build
         case .failure(let error):state["last_error"] = error.localizedDescription
         }
-        store.set(state,forKey:"appUpdateState");store.synchronize()
+        set(state,"appUpdateState",bundleID)
     }
     static func status(_ bundleID:String,source:AppUpdateSource) -> [String:Any] {
         let options = options(bundleID)
         let data = (try? JSONEncoder().encode(options)) ?? Data("{}".utf8)
-        return ["options":(try? JSONSerialization.jsonObject(with:data)) ?? [:],"history":defaults(bundleID).dictionary(forKey:"appUpdateState") ?? [:],"source":describe(self.source(source,bundleID))]
+        return ["options":(try? JSONSerialization.jsonObject(with:data)) ?? [:],"history":value("appUpdateState",bundleID) as? [String:Any] ?? [:],"source":describe(self.source(source,bundleID))]
     }
     static func due(_ bundleID:String,at:Date = Date()) -> Bool {
         let settings = options(bundleID)
         guard settings.automaticCheck,(settings.remindAfter ?? 0) <= at.timeIntervalSince1970 else { return false }
-        let last = defaults(bundleID).dictionary(forKey:"appUpdateState")?["last_attempt_at"] as? Double ?? 0
+        let last = (value("appUpdateState",bundleID) as? [String:Any])?["last_attempt_at"] as? Double ?? 0
         return at.timeIntervalSince1970 - last >= Double(settings.intervalHours) * 3600
     }
 }
@@ -243,7 +283,7 @@ enum AppUpdateChecker {
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         session.dataTask(with: request) { data, response, error in
             defer { session.finishTasksAndInvalidate() }
-            if let error { completion(.failure(error)); return }
+            if let error { completion(.failure(networkFailure(error))); return }
             guard let response = response as? HTTPURLResponse, response.url?.scheme == "https", response.statusCode == 200 else {
                 let code = (response as? HTTPURLResponse)?.statusCode ?? 0
                 completion(.failure(AppUpdateError("未能读取发行记录（HTTP \(code)）。请稍后重试。"))); return
@@ -254,6 +294,30 @@ enum AppUpdateChecker {
             completion(.success(data))
         }.resume()
         #endif
+    }
+
+    /// A failed request in plain words. The system text sits inside 「检查未完成：…」 otherwise, often in English whatever
+    /// the app's language ("The operation couldn’t be completed. Operation not permitted" when a firewall or sandbox
+    /// blocks the connection, MacKit 2026-11-18); it stays in `detail`. Errors this does not recognise pass through.
+    static func networkFailure(_ error: Error) -> Error {
+        var chain: [NSError] = [error as NSError]
+        while chain.count < 4, let next = chain.last?.userInfo[NSUnderlyingErrorKey] as? NSError { chain.append(next) }
+        let detail = (error as NSError).localizedDescription
+        if chain.contains(where: { ["kNWErrorDomainPOSIX", NSPOSIXErrorDomain].contains($0.domain) && [Int(EPERM), Int(EACCES)].contains($0.code) }) {
+            return AppUpdateError("这台 Mac 不允许它联网（被防火墙或沙箱拦下）。", detail: detail)
+        }
+        guard let url = chain.first(where: { $0.domain == NSURLErrorDomain }) else { return error }
+        switch url.code {
+        case NSURLErrorNotConnectedToInternet, NSURLErrorNetworkConnectionLost, NSURLErrorDataNotAllowed, NSURLErrorInternationalRoamingOff:
+            return AppUpdateError("这台 Mac 没有连上网络。", detail: detail)
+        case NSURLErrorTimedOut: return AppUpdateError("更新服务器没有及时回应（连接超时）。", detail: detail)
+        case NSURLErrorCannotFindHost, NSURLErrorDNSLookupFailed: return AppUpdateError("找不到更新服务器（网络或域名解析不通）。", detail: detail)
+        case NSURLErrorCannotConnectToHost: return AppUpdateError("连不上更新服务器。", detail: detail)
+        case NSURLErrorSecureConnectionFailed, NSURLErrorServerCertificateHasBadDate, NSURLErrorServerCertificateUntrusted,
+             NSURLErrorServerCertificateHasUnknownRoot, NSURLErrorServerCertificateNotYetValid:
+            return AppUpdateError("和更新服务器建立安全连接失败。", detail: detail)
+        default: return error
+        }
     }
 
     static func manifest(_ data: Data, at feed: URL, bundleID: String, channel: String? = nil) throws -> AppRelease {
@@ -422,6 +486,7 @@ enum LifecycleText {
         "UserDefaults 配置不能是 null": "A UserDefaults setting cannot be null",
         // AppLifecycle update checks
         "检查间隔应为 1–720 小时": "The check interval must be 1–720 hours",
+        "更新选项没有存上": "The update options were not saved",
         "无效的更新渠道": "Invalid update channel",
         "无效的更新渠道。": "Invalid update channel.",
         "HTTPS 发行源": "HTTPS release source",
@@ -433,6 +498,12 @@ enum LifecycleText {
         "无效的发行仓库。": "Invalid release repository.",
         "未配置 App Store 发行渠道。": "No App Store release channel is configured.",
         "更新来源必须使用 HTTPS。": "The update source must use HTTPS.",
+        "这台 Mac 不允许它联网（被防火墙或沙箱拦下）。": "This Mac does not let the app go online (a firewall or sandbox blocked it).",
+        "这台 Mac 没有连上网络。": "This Mac is not connected to the internet.",
+        "更新服务器没有及时回应（连接超时）。": "The update server did not answer in time.",
+        "找不到更新服务器（网络或域名解析不通）。": "The update server could not be found (network or DNS is down).",
+        "连不上更新服务器。": "Could not connect to the update server.",
+        "和更新服务器建立安全连接失败。": "A secure connection to the update server failed.",
         "发行记录为空或过大。": "The release record is empty or too large.",
         "发行记录缺少有效版本。": "The release record has no valid version.",
         "发行包属于另一个 App。": "The release belongs to another app.",

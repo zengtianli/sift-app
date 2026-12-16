@@ -1,16 +1,179 @@
 import AppKit
 import Carbon.HIToolbox
+import CryptoKit
 import ServiceManagement
 
 // What the window does to the owner's files and to this Mac's system registrations, each as one function. The menu
-// and the Settings buttons call them, and so do the commands `sift trash`, `sift hotkey …` and `sift login-item …`
-// (AppActions below), so a command and the window cannot drift apart.
+// and the Settings buttons call them, and so do the commands `sift trash`, `sift hotkey …`, `sift login-item …` and
+// `sift menu-bar …` (AppActions below), so a command and the window cannot drift apart. `sift diagnostics` and
+// `sift feedback` get the documents Settings saves (SiftDiagnostics).
 
 enum FileActions {
-    /// File › Move to Trash (⌘⌫, after its dialog) and `sift trash … --yes`: the Finder's own move, so Put Back works.
+    struct TrashItem: Codable {
+        let transaction: UUID
+        let original: URL
+        let trashed: URL
+        /// Who sat at `trashed` right after the move: the shared `FileRow.Identity` (device, inode, creation time,
+        /// type). Put-back checks it there again (`FileRow.putBack`). A receipt written before 2026-11-28 held Sift's
+        /// own identity without the type: it reads as nil and is not put back, as FileRow does with any item it did not
+        /// identify (none were left on this Mac when it changed).
+        let identity: FileRow.Identity?
+        var row: [String: String] { ["path": original.path, "trash_path": trashed.path] }
+        var moved: FileRow.Moved { FileRow.Moved(original: original, trashed: trashed, identity: identity) }
+
+        init(transaction: UUID, original: URL, trashed: URL, identity: FileRow.Identity?) {
+            self.transaction = transaction; self.original = original; self.trashed = trashed; self.identity = identity
+        }
+        init(from decoder: Decoder) throws {
+            let values = try decoder.container(keyedBy: CodingKeys.self)
+            transaction = try values.decode(UUID.self, forKey: .transaction)
+            original = try values.decode(URL.self, forKey: .original)
+            trashed = try values.decode(URL.self, forKey: .trashed)
+            identity = (try? values.decodeIfPresent(FileRow.Identity.self, forKey: .identity)) ?? nil
+        }
+    }
+
+    struct PutBackResult {
+        var restored: [TrashItem] = []
+        var failed: [(item: TrashItem, reason: String)] = []
+    }
+
+    // One private, atomic receipt per returned Trash path. Reading the receipt also works
+    // after Sift restarts; an unrelated item subsequently given that name cannot use it.
+    private static let receipts = AppDelegate.supportDirectory.appendingPathComponent("trash-receipts", isDirectory: true)
+    // Failed writes still support Undo during this session. Accessed on the main thread.
+    private static var unsaved: [String: TrashItem] = [:]
+    private static func receipt(for path: String) -> URL {
+        let digest = SHA256.hash(data: Data(path.utf8)).map { String(format: "%02x", $0) }.joined()
+        return receipts.appendingPathComponent(digest)
+    }
+
+    static func recorded(_ path: String) throws -> TrashItem {
+        if let item = unsaved[path] { return item }
+        let data = try Data(contentsOf: receipt(for: path))
+        let item = try PropertyListDecoder().decode(TrashItem.self, from: data)
+        guard item.trashed.path == path else { throw CocoaError(.fileReadCorruptFile) }
+        return item
+    }
+
+    /// `sift trash … --yes`: the Finder's own move, so Put Back works.
     /// The completion runs on the main queue with the new locations of what was moved and the error for the rest.
-    static func recycle(_ urls: [URL], completion: @escaping (_ moved: [URL: URL], _ error: Error?) -> Void) {
-        NSWorkspace.shared.recycle(urls, completionHandler: completion)
+    static func recycle(_ urls: [URL], completion: @escaping ([TrashItem], Error?) -> Void) {
+        NSWorkspace.shared.recycle(urls) { moved, workspaceError in
+            DispatchQueue.main.async {
+                // Identified now, right after the move (FileRow.Moved(original:trashed:)).
+                let (items, storageError) = remember(moved.map { FileRow.Moved(original: $0.key, trashed: $0.value) })
+                completion(items, workspaceError ?? storageError)
+            }
+        }
+    }
+
+    /// One receipt per item just moved to the Trash (by `recycle` or by a window's ⌘⌫ through the shared FileRow.trash),
+    /// so `putBack` — the windows' ⌘Z and Undo, and `sift trash put-back` — can restore it, also after Sift restarts.
+    /// A receipt that cannot be written still supports Undo in this session; the first such error is returned.
+    static func remember(_ moved: [FileRow.Moved]) -> ([TrashItem], Error?) {
+        var error: Error?
+        let items = moved.map { TrashItem(transaction: UUID(), original: $0.original, trashed: $0.trashed, identity: $0.identity) }
+        for item in items {
+            do {
+                try FileManager.default.createDirectory(at: receipts, withIntermediateDirectories: true,
+                                                       attributes: [.posixPermissions: 0o700])
+                try PropertyListEncoder().encode(item).write(to: receipt(for: item.trashed.path), options: .atomic)
+                unsaved.removeValue(forKey: item.trashed.path)
+            } catch let storageError {
+                unsaved[item.trashed.path] = item
+                error = error ?? storageError
+            }
+        }
+        return (items, error)
+    }
+
+    /// The windows' ⌘Z and Undo, and `sift trash put-back`: the shared `FileRow.putBack` — only the item that was moved
+    /// goes back (the same identity in the Trash), never over a name that is taken now — then this move's receipts go.
+    static func putBack(_ items: [TrashItem]) -> PutBackResult {
+        let shared = FileRow.putBack(items.map(\.moved))
+        var restored = shared.restored, failures = shared.failed
+        var result = PutBackResult()
+        for item in items {
+            if let index = restored.firstIndex(of: item.original) {
+                restored.remove(at: index)
+                result.restored.append(item)
+                forget(item)
+            } else if let index = failures.firstIndex(where: { $0.url == item.original }) {
+                result.failed.append((item, failures.remove(at: index).reason))
+            } else {
+                result.failed.append((item, FileRowText.gone))
+            }
+        }
+        return result
+    }
+
+    /// The receipt of this move only: a later move that landed on the same Trash name keeps its own.
+    private static func forget(_ item: TrashItem) {
+        let path = item.trashed.path
+        if unsaved[path]?.transaction == item.transaction { unsaved.removeValue(forKey: path) }
+        if let data = try? Data(contentsOf: receipt(for: path)),
+           (try? PropertyListDecoder().decode(TrashItem.self, from: data))?.transaction == item.transaction {
+            try? FileManager.default.removeItem(at: receipt(for: path))
+        }
+    }
+}
+
+/// ⌘⌫ in the search window and in Window › Space… (owner-standard rule 6, as the Finder and Clip do): no dialog. The
+/// shared FileRow.trash moves the files and words the result; each moved item gets the receipt `sift trash put-back`
+/// reads. The window says so on its status line with the shared UndoNotice (`offer`), which registers ⌘Z and shows Undo
+/// beside it; either one puts the batch back, once, through `FileActions.putBack` — the shared, identity-checked
+/// FileRow.putBack, as the command does. Only the move to the Trash goes through here: it can be undone, so it asks
+/// nothing.
+final class WindowTrash {
+    let items: [FileActions.TrashItem]
+    let result: FileRow.TrashResult
+    let storageError: Error?
+    /// How many times the batch was put back: ⌘Z and Undo are one step (UndoNotice), so at most once.
+    private(set) var putBackRuns = 0
+    var putBackDone: Bool { putBackRuns > 0 }
+
+    private init(items: [FileActions.TrashItem], result: FileRow.TrashResult, storageError: Error?) {
+        self.items = items; self.result = result; self.storageError = storageError
+    }
+
+    /// Moves `urls` to the Trash now. ⌘Z is registered by `offer`, not by FileRow.trash (undo: nil), so the two are
+    /// never both on the stack.
+    static func move(_ urls: [URL]) -> WindowTrash {
+        var outcome = FileRow.TrashResult()
+        FileRow.trash(urls, undo: nil) { outcome = $0 }
+        let (items, error) = FileActions.remember(outcome.moved)
+        return WindowTrash(items: items, result: outcome, storageError: error)
+    }
+
+    /// What `sift trash` moved (FileActions.recycle, receipts already kept): the search window says so and ⌘Z puts it
+    /// back, as after its own ⌘⌫. `error` is what the command could not move or record.
+    static func adopt(_ items: [FileActions.TrashItem], error: Error?) -> WindowTrash {
+        var result = FileRow.TrashResult()
+        result.moved = items.map(\.moved)
+        return WindowTrash(items: items, result: result, storageError: error)
+    }
+
+    var canPutBack: Bool { !putBackDone && !items.isEmpty }
+    var problem: Bool { !result.failed.isEmpty || storageError != nil }
+
+    /// The status line: FileRow's wording (“已移到废纸篓 3 项 · ⌘Z 放回”, and what was not moved and why).
+    var summary: String {
+        var text = result.summary
+        if let storageError { text += (text.isEmpty ? "" : "；") + SiftText.error(storageError).localizedDescription }
+        return text
+    }
+
+    /// Says `text` (the summary unless given) on the window's status line, registers ⌘Z and shows Undo (the shared
+    /// UndoNotice). `then` gets the put-back result, once, after either one. Nothing moved: only said, no Undo.
+    @MainActor
+    func offer(on notice: UndoNotice, text: String? = nil, lasts: TimeInterval?, then: @escaping (FileActions.PutBackResult) -> Void) {
+        let text = text ?? summary
+        guard canPutBack else { notice.say(text, problem: problem, lasts: lasts); return }
+        notice.offer(text, name: FileRowText.trash, problem: problem, lasts: lasts) { [self] in
+            putBackRuns += 1
+            then(FileActions.putBack(items))
+        }
     }
 }
 
@@ -81,18 +244,37 @@ enum LoginItem {
     }
 }
 
-/// The app's side of `sift trash`, `sift hotkey …` and `sift login-item …`. The CLI (core/src/bin/sift.rs) sends
+/// Settings › Show in Menu Bar and `sift menu-bar`: the stored choice and the icon that follows it. On unless turned
+/// off (main.swift registers the default); it stays on this Mac (not in Lifecycle.defaultsKeys).
+enum MenuBarSetting {
+    static let key = "menuBar"
+    /// Puts the icon up or takes it down to match the stored choice, and whether it is up (AppDelegate, which owns it).
+    static var apply: () -> Void = {}
+    static var iconShown: () -> Bool = { false }
+
+    static var on: Bool { UserDefaults.standard.bool(forKey: key) }
+
+    /// The switch and `sift menu-bar on|off`.
+    static func set(_ on: Bool) {
+        Prefs.set(on, forKey: key)
+        apply()
+    }
+}
+
+/// The app's side of `sift trash`, `sift hotkey …`, `sift login-item …`, `sift menu-bar …`, `sift diagnostics` and
+/// `sift feedback`. The CLI (core/src/bin/sift.rs) sends
 /// them over its socket as an `app` request; the core (Service.app_action) calls the handler below on that
 /// request's thread. The work is done on the main thread by the functions above, and the windows that show the
 /// changed value follow. Replies are one JSON object: ok, and on failure code and error.
 enum AppActions {
+    private static weak var engine: Engine?
     private static weak var hotkey: GlobalHotkey?
     private static weak var search: SearchWindowController?
     private static var settings: () -> SettingsWindowController? = { nil }
 
     static func install(engine: Engine, hotkey: GlobalHotkey, search: SearchWindowController,
                         settings: @escaping () -> SettingsWindowController?) {
-        self.hotkey = hotkey; self.search = search; self.settings = settings
+        self.engine = engine; self.hotkey = hotkey; self.search = search; self.settings = settings
         engine.setActionHandler { request in
             guard let request else { return nil }
             return strdup(AppActions.answer(String(cString: request)))
@@ -104,10 +286,12 @@ enum AppActions {
               let action = request["action"] as? String else { return line(failure("usage", "the request names no action")) }
         switch action {
         case "trash": return line(trash(request))
+        case "trash_put_back": return line(onMain(seconds: 110) { putBack(request) })
         case "shortcuts", "shortcut_set", "shortcut_clear", "saved", "saved_add", "saved_remove", "file_info", "file_rename":
             return line(onMain(seconds: 20) { features(action, request) })
-        case "hotkey", "hotkey_set", "hotkey_clear", "login_item", "login_item_set":
+        case "hotkey", "hotkey_set", "hotkey_clear", "login_item", "login_item_set", "menu_bar", "menu_bar_set":
             return line(onMain(seconds: 20) { system(action, request) })
+        case "diagnostics", "feedback": return line(onMain(seconds: 20) { diagnostics(action, request) })
         default: return line(failure("usage", "unknown action \(action)"))
         }
     }
@@ -161,22 +345,26 @@ enum AppActions {
         guard let paths = request["paths"] as? [String], !paths.isEmpty, paths.allSatisfy({ $0.hasPrefix("/") && $0 != "/" }) else {
             return failure("usage", "trash needs absolute paths")
         }
-        var outcome: (moved: [URL: URL], error: Error?)?
+        var outcome: (moved: [FileActions.TrashItem], error: Error?)?
         let done = DispatchSemaphore(value: 0)
         DispatchQueue.main.async {
             FileActions.recycle(paths.map { URL(fileURLWithPath: $0) }) { moved, error in
                 outcome = (moved, error)
-                search?.resultsMayHaveChanged()
+                search?.didRecycle(moved, error: error)
                 done.signal()
             }
         }
         guard done.wait(timeout: .now() + 110) == .success, let outcome else {
             return failure("timeout", "the move to the Trash did not finish within 110 s; look at the paths before trying again")
         }
-        let moved = Dictionary(outcome.moved.map { ($0.key.path, $0.value.path) }, uniquingKeysWith: { first, _ in first })
+        let moved = Dictionary(outcome.moved.map { ($0.original.path, $0.trashed.path) }, uniquingKeysWith: { first, _ in first })
         let trashed = paths.compactMap { path in moved[path].map { ["path": path, "trash_path": $0] } }
         let left = paths.filter { moved[$0] == nil }
-        guard !left.isEmpty else { return ["ok": true, "trashed": trashed] }
+        guard !left.isEmpty else {
+            var reply: [String: Any] = ["ok": true, "trashed": trashed]
+            if let error = outcome.error { reply["warning"] = error.localizedDescription }
+            return reply
+        }
         // One error comes back for all that stayed; where it names a file, that file gets its own reason.
         let whole = outcome.error?.localizedDescription ?? "the system did not move it"
         let underlying = ((outcome.error as NSError?)?.userInfo["NSUnderlyingErrors"] as? [NSError]) ?? []
@@ -189,13 +377,54 @@ enum AppActions {
         return reply
     }
 
-    // MARK: Global shortcut and login item
+    private static func putBack(_ request: [String: Any]) -> [String: Any] {
+        guard request["confirmed"] as? Bool == true else { return failure("confirmation_required", "put-back requires --yes") }
+        guard let paths = request["paths"] as? [String], !paths.isEmpty, paths.allSatisfy({ $0.hasPrefix("/") }) else {
+            return failure("usage", "put-back needs the trash_path of each item")
+        }
+        var items: [FileActions.TrashItem] = []
+        var failed: [[String: String]] = []
+        for path in paths {
+            do { items.append(try FileActions.recorded(path)) }
+            catch { failed.append(["trash_path": path, "error": "No readable Sift record of the original location"]) }
+        }
+        let result = FileActions.putBack(items)
+        if !result.restored.isEmpty { search?.resultsMayHaveChanged() }
+        for (item, reason) in result.failed { failed.append(item.row.merging(["error": reason]) { _, new in new }) }
+        var reply: [String: Any] = ["ok": true]
+        if let first = failed.first {
+            reply = failure("put_back_failed", first["error"] ?? "put-back failed")
+            reply["failed"] = failed
+        }
+        reply["count"] = result.restored.count
+        reply["restored"] = result.restored.map(\.row)
+        return reply
+    }
+
+    // MARK: Diagnostics and the issue report
+
+    /// The bytes the two save panels write, for the command to print or write where the caller said. Read-only here,
+    /// so a --headless instance answers too.
+    private static func diagnostics(_ action: String, _ request: [String: Any]) -> [String: Any] {
+        guard let engine else { return failure("failed", "Sift has no engine yet") }
+        do {
+            let document: Data
+            if action == "feedback" {
+                guard let note = request["description"] as? String else { return failure("usage", "feedback needs a description") }
+                document = try SiftDiagnostics.report(note, engine)
+            } else { document = try SiftDiagnostics.diagnostics(engine) }
+            return ["ok": true, "document": String(decoding: document, as: UTF8.self)]
+        } catch { return failure("failed", error.localizedDescription) }
+    }
+
+    // MARK: Global shortcut, login item and menu bar icon
 
     private static func system(_ action: String, _ request: [String: Any]) -> [String: Any] {
         // A --headless instance is a verification run: it never takes a system-wide key (the stored combination is
-        // the owner's, unregistered here) and must not change a login item. Reading the login item is harmless.
-        if Prefs.headless && action != "login_item" {
-            return failure("unavailable", "this Sift runs --headless (a verification instance): it has no global shortcut and changes no login item")
+        // the owner's, unregistered here), has no menu bar icon and must not change a login item. Reading the login
+        // item and the menu bar choice is harmless.
+        if Prefs.headless && action != "login_item" && action != "menu_bar" {
+            return failure("unavailable", "this Sift runs --headless (a verification instance): it has no global shortcut or menu bar icon and changes no login item")
         }
         switch action {
         case "login_item": return describe(LoginItem.status)
@@ -212,6 +441,18 @@ enum AppActions {
             settings()?.showSystemSettings()
             let now = LoginItem.status
             return describe(now).merging(["changed": now != before]) { $1 }
+        case "menu_bar": return describeMenuBar()
+        case "menu_bar_set":
+            guard let on = request["on"] as? Bool else { return failure("usage", "menu_bar_set needs on") }
+            let before = MenuBarSetting.on
+            // Asking for the choice it already has stores nothing, as the switch cannot be set to what it shows.
+            if before != on { MenuBarSetting.set(on) }
+            settings()?.showSystemSettings()
+            let now = describeMenuBar()
+            guard MenuBarSetting.on == on else {
+                return failure("menu_bar_failed", "the choice could not be stored").merging(now) { mine, _ in mine }
+            }
+            return now.merging(["changed": before != on]) { $1 }
         default: break
         }
         guard let hotkey else { return failure("failed", "Sift has no global shortcut object yet") }
@@ -242,6 +483,11 @@ enum AppActions {
 
     private static func describe(_ status: SMAppService.Status) -> [String: Any] {
         ["ok": true, "login_item": LoginItem.name(status), "enabled": status == .enabled]
+    }
+
+    /// `menu_bar` is what the switch shows, `icon_shown` whether this process has the icon up right now.
+    private static func describeMenuBar() -> [String: Any] {
+        ["ok": true, "menu_bar": MenuBarSetting.on, "icon_shown": MenuBarSetting.iconShown()]
     }
 
     // MARK: Plumbing

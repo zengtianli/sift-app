@@ -31,6 +31,10 @@ pub struct Config {
     pub ignore_paths: Vec<PathBuf>,
     #[serde(default)]
     pub include_paths: Vec<PathBuf>,
+    /// Folders and files `sift dups` never lists, opens or hashes. They stay searchable
+    /// by name; a change here never re-indexes. Stays on this Mac (not exported or synced).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dups_exclude: Vec<PathBuf>,
     /// Where `config.json`, `index.db` and `sift.sock` live. Not persisted.
     #[serde(skip)]
     pub support_dir: PathBuf,
@@ -51,9 +55,16 @@ impl Config {
             root: default_root(std::env::var_os("SIFT_DEFAULT_ROOT")),
             ignore_paths: DEFAULT_IGNORE_PATHS.iter().map(PathBuf::from).collect(),
             include_paths: Vec::new(),
+            dups_exclude: Vec::new(),
             support_dir: support_dir.to_path_buf(),
         }
         .normalized()
+    }
+
+    /// The same index: only these settings make a re-index necessary.
+    pub fn same_index(&self, other: &Self) -> bool {
+        self.root == other.root && self.ignore_paths == other.ignore_paths
+            && self.include_paths == other.include_paths && self.support_dir == other.support_dir
     }
 
     /// Reads `config.json`, falling back to defaults when it is missing.
@@ -93,7 +104,7 @@ impl Config {
 
     /// Validate before normalization: never silently broaden a malformed root or drop a line.
     pub fn validated(self) -> Result<Self> {
-        for path in std::iter::once(&self.root).chain(&self.ignore_paths).chain(&self.include_paths) {
+        for path in std::iter::once(&self.root).chain(&self.ignore_paths).chain(&self.include_paths).chain(&self.dups_exclude) {
             if expand(path).is_none() {
                 bail!("路径 {} 必须是绝对路径或 ~/ 开头；原配置未修改", path.display());
             }
@@ -109,15 +120,21 @@ impl Config {
     /// On a bad primary file restore its last valid scope, or an empty private scope.
     /// The damaged file stays untouched for diagnosis and an explicit Settings save.
     pub fn recover(support_dir: &Path) -> Self {
+        // What `sift dups` must not read outlives a damaged index scope whenever it is still legible.
+        let dups_exclude: Vec<PathBuf> = fs::read(support_dir.join("config.json")).ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .and_then(|value| serde_json::from_value(value["dups_exclude"].clone()).ok())
+            .unwrap_or_default();
         if let Ok(bytes) = fs::read(support_dir.join("config-last-good.json")) {
             if let Ok(mut config) = serde_json::from_slice::<Self>(&bytes) {
                 config.support_dir = support_dir.to_path_buf();
+                config.dups_exclude.extend(dups_exclude.iter().filter(|p| expand(p).is_some()).cloned());
                 if let Ok(config) = config.validated() { return config; }
             }
         }
         let empty = support_dir.join("configuration-needs-repair");
         let _ = fs::create_dir_all(&empty);
-        Self { root: empty, ignore_paths: vec![], include_paths: vec![], support_dir: support_dir.to_path_buf() }.normalized()
+        Self { root: empty, ignore_paths: vec![], include_paths: vec![], dups_exclude, support_dir: support_dir.to_path_buf() }.normalized()
     }
 
     pub fn db_path(&self) -> PathBuf {
@@ -149,6 +166,7 @@ impl Config {
             self.ignore_paths.push(PathBuf::from(SYSTEM_IGNORE_PATH));
         }
         self.include_paths = clean(self.include_paths);
+        self.dups_exclude = clean(self.dups_exclude);
         self
     }
 }
@@ -186,6 +204,10 @@ pub struct ConfigEdit {
     pub include_add: Vec<PathBuf>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub include_remove: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dups_exclude_add: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dups_exclude_remove: Vec<PathBuf>,
 }
 
 impl ConfigEdit {
@@ -199,13 +221,16 @@ impl ConfigEdit {
     /// rejected, because it would otherwise re-index the wrong tree.
     pub fn apply(&self, base: &Config) -> Result<Config> {
         let all = self.root.iter().chain(&self.ignore_add).chain(&self.ignore_remove)
-            .chain(&self.include_add).chain(&self.include_remove);
+            .chain(&self.include_add).chain(&self.include_remove)
+            .chain(&self.dups_exclude_add).chain(&self.dups_exclude_remove);
         for path in all {
             if expand(path).is_none() {
                 bail!("{:?} is not an absolute path (use /… or ~/…)", path.display().to_string());
             }
         }
         let mut next = if self.defaults { Config::default_in(&base.support_dir) } else { base.clone() };
+        // `--defaults` resets the index scope, not what `sift dups` must leave alone.
+        next.dups_exclude = base.dups_exclude.clone();
         if let Some(root) = &self.root {
             let root = expand(root).expect("checked above");
             if !root.is_dir() {
@@ -220,6 +245,7 @@ impl ConfigEdit {
         };
         edit(&mut next.ignore_paths, &self.ignore_remove, &self.ignore_add);
         edit(&mut next.include_paths, &self.include_remove, &self.include_add);
+        edit(&mut next.dups_exclude, &self.dups_exclude_remove, &self.dups_exclude_add);
         Ok(next.normalized())
     }
 }
@@ -252,7 +278,7 @@ fn default_root(named: Option<OsString>) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/"))
 }
 
-fn expand(path: &Path) -> Option<PathBuf> {
+pub(crate) fn expand(path: &Path) -> Option<PathBuf> {
     let s = path.to_str()?.trim();
     if s.contains('\0') { return None; }
     let expanded = if s == "~" {
@@ -275,6 +301,7 @@ mod tests {
             root: PathBuf::from("/"),
             ignore_paths: vec!["~/x".into(), "rel".into(), "/Volumes".into(), "/Volumes".into()],
             include_paths: vec![],
+            dups_exclude: vec![],
             support_dir: PathBuf::new(),
         }
         .normalized();
@@ -323,5 +350,24 @@ mod tests {
         let reset = ConfigEdit { defaults: true, ..Default::default() }.apply(&fewer).unwrap();
         assert_eq!(reset, base);
         assert!(ConfigEdit::default().is_empty() && !add.is_empty());
+    }
+
+    #[test]
+    fn dups_exclude_is_edited_alone_and_survives_everything_else() {
+        let base = Config::default_in(Path::new("/tmp/sift-dups-test"));
+        // Absent from config.json until something is excluded; older files load unchanged.
+        assert!(!serde_json::to_string(&base).unwrap().contains("dups_exclude"));
+        assert!(serde_json::from_str::<Config>(r#"{"root":"/","ignore_paths":[]}"#).unwrap().dups_exclude.is_empty());
+        let add = ConfigEdit { dups_exclude_add: vec!["~/Private".into(), "/x/y".into(), "/x/y".into()], ..Default::default() };
+        let next = add.apply(&base).unwrap();
+        assert_eq!(next.dups_exclude, vec![home().join("Private"), PathBuf::from("/x/y")]);
+        assert!(next != base && next.same_index(&base));
+        assert_eq!(add.apply(&next).unwrap(), next);
+        // Resetting the index scope keeps it; only its own edit removes it.
+        assert_eq!(ConfigEdit { defaults: true, ..Default::default() }.apply(&next).unwrap().dups_exclude, next.dups_exclude);
+        let gone = ConfigEdit { dups_exclude_remove: vec!["~/Private".into()], ..Default::default() }.apply(&next).unwrap();
+        assert_eq!(gone.dups_exclude, vec![PathBuf::from("/x/y")]);
+        assert!(ConfigEdit { dups_exclude_add: vec!["relative".into()], ..Default::default() }.apply(&base).is_err());
+        assert!(!ConfigEdit { ignore_add: vec!["/z".into()], ..Default::default() }.apply(&next).unwrap().same_index(&next));
     }
 }

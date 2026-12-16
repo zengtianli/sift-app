@@ -5,6 +5,7 @@
 
 use crate::{
     config::ConfigEdit,
+    dups::{self, FileScope},
     engine::{Engine, Row, SortKey},
     service::Service,
 };
@@ -52,6 +53,9 @@ pub struct Request {
     /// `{"action":"trash","paths":[…],"confirmed":true}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<Value>,
+    /// `files`: which files `sift dups` wants named.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<FileScope>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -144,6 +148,10 @@ fn serve(stream: UnixStream, service: &Service) -> Result<()> {
             Ok(()) => return Ok(()),
             Err(e) => json!({"ok": false, "error": format!("{e:#}")}),
         },
+        Ok(req) if req.op == "files" => match files(req, service, &mut stream) {
+            Ok(()) => return Ok(()),
+            Err(e) => json!({"ok": false, "error": format!("{e:#}")}),
+        },
         Ok(req) if req.op == "quit" => match service.quit_blocker().filter(|_| !req.force) {
             Some(reason) => json!({"ok": false, "error": reason, "state": "scanning", "pid": std::process::id()}),
             None => {
@@ -217,21 +225,40 @@ fn search(req: Request, engine: &Engine, out: &mut impl Write) -> Result<()> {
         out.flush()?;
         return Ok(());
     }
-    let Some((outcome, took, revision)) = engine.search_versioned(req.dir, req.query, req.case_insensitive, false)? else {
-        bail!("search was superseded by a newer one");
+    // The rows are read in a second step, and a batch of file events applied between
+    // the two makes the result indices stale. Under a steady stream of events that
+    // happened to about one search in a thousand, and a caller that did not look at
+    // `ok` saw an empty list. So the first chunk is read before anything is written,
+    // and the whole search is done again when the index moved in between.
+    const ATTEMPTS: usize = 3;
+    let mut attempt = 0;
+    let (outcome, took, revision, indices, start, end, mut head) = loop {
+        attempt += 1;
+        let Some((mut outcome, took, revision)) =
+            engine.search_versioned(req.dir.clone(), req.query.clone(), req.case_insensitive, false)? else {
+            bail!("search was superseded by a newer one");
+        };
+        let mut indices = outcome.nodes.take().unwrap_or_default();
+        if let Some(key) = sort {
+            indices = match engine.sort_at(indices, key, req.desc, false, Some(revision))
+                .context("index changed during sorting; retry the search") {
+                Ok(sorted) => sorted,
+                Err(_) if attempt < ATTEMPTS => continue,
+                Err(e) => return Err(e),
+            };
+        } else if req.desc {
+            indices.reverse();
+        }
+        let total = indices.len();
+        let start = req.offset.min(total);
+        let end = req.limit.map_or(total, |l| start.saturating_add(l).min(total));
+        let wanted = (end - start).min(ROW_CHUNK);
+        let head = engine.nodes_at(indices[start..start + wanted].to_vec(), Some(revision));
+        if head.len() != wanted && attempt < ATTEMPTS { continue; }
+        break (outcome, took, revision, indices, start, end, Some((wanted, head)));
     };
     let case_insensitive = req.case_insensitive;
-    let mut indices = outcome.nodes.unwrap_or_default();
-    if let Some(key) = sort {
-        indices = engine
-            .sort_at(indices, key, req.desc, false, Some(revision))
-            .context("index changed during sorting; retry the search")?;
-    } else if req.desc {
-        indices.reverse();
-    }
     let total = indices.len();
-    let start = req.offset.min(total);
-    let end = req.limit.map_or(total, |l| start.saturating_add(l).min(total));
     // Engine-side search time, as the app's status bar shows it (no queueing or I/O).
     let search_ms = took.as_secs_f64() * 1000.0;
     // The index health travels with the results, so an agent sees when they may be
@@ -252,7 +279,10 @@ fn search(req: Request, engine: &Engine, out: &mut impl Write) -> Result<()> {
     let mut first = true;
     let mut changed = false;
     for chunk in indices[start..end].chunks(ROW_CHUNK) {
-        let rows = engine.nodes_at(chunk.to_vec(), Some(revision));
+        let rows = match head.take() {
+            Some((wanted, rows)) => { debug_assert_eq!(wanted, chunk.len()); rows }
+            None => engine.nodes_at(chunk.to_vec(), Some(revision)),
+        };
         if rows.len() != chunk.len() { changed = true; break; }
         for node in rows {
             if !first {
@@ -265,6 +295,52 @@ fn search(req: Request, engine: &Engine, out: &mut impl Write) -> Result<()> {
     }
     if changed { out.write_all(b"],\"ok\":false,\"error\":\"index changed while reading results; retry the search\",\"retryable\":true}\n")?; }
     else { out.write_all(b"],\"ok\":true}\n")?; }
+    out.flush()?;
+    Ok(())
+}
+
+/// `sift dups`: the files of a scope, `{"paths":[…]}` per line, then one object with `ok`.
+/// What the settings' `dups_exclude` or the request excludes is left out on the index
+/// thread and checked again on every path, because an index slot can be reused between
+/// two chunks.
+fn files(req: Request, service: &Service, out: &mut impl Write) -> Result<()> {
+    let config = service.config();
+    let scope = dups::resolve(&req.files.unwrap_or_default(), &config);
+    let listing = service.engine.list_files(scope.clone())?;
+    let mut reply = if !listing.refused.is_empty() {
+        json!({"ok": false, "code": "excluded", "dirs": listing.refused,
+               "error": "inside a place sift dups leaves alone (dups_exclude, --exclude, .git, node_modules, an app bundle, caches)"})
+    } else if !listing.not_indexed.is_empty() {
+        json!({"ok": false, "code": "not_indexed", "dirs": listing.not_indexed,
+               "error": "not in the index (outside the index root, or a skipped folder; a link counts as the folder it leads to; see `sift config`)"})
+    } else {
+        let mut excluded = listing.excluded;
+        let mut builtin = listing.builtin;
+        for chunk in listing.nodes.chunks(ROW_CHUNK) {
+            let mut paths = service.engine.paths(chunk.to_vec())?;
+            paths.retain(|path| {
+                if scope.excludes(path) {
+                    excluded += 1;
+                    return false;
+                }
+                if dups::builtin_skip(path, false) {
+                    builtin += 1;
+                    return false;
+                }
+                true
+            });
+            serde_json::to_writer(&mut *out, &json!({"paths": paths}))?;
+            out.write_all(b"\n")?;
+            out.flush()?;
+        }
+        let s = &service.engine.status;
+        json!({"ok": true, "root": config.root, "excluded": excluded, "builtin": builtin, "symlinks": listing.symlinks,
+               "state": s.state().as_str(), "rebuild_required": s.rebuild_required.load(Ordering::Relaxed),
+               "repairing": s.repairing.load(Ordering::Relaxed)})
+    };
+    reply["live"] = json!(true);
+    serde_json::to_writer(&mut *out, &reply)?;
+    out.write_all(b"\n")?;
     out.flush()?;
     Ok(())
 }
@@ -304,8 +380,10 @@ impl std::error::Error for SocketBlocked {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> { Some(&self.source) }
 }
 
-/// Like `request`, but gives up after `timeout` (then the error is `TimedOut`).
-pub fn request_within(socket: &Path, req: &Request, timeout: Option<Duration>) -> Result<Option<Value>> {
+/// Connects and sends one request; the replies are left to read. `None`: no app listens.
+/// The read limit is set before anything is sent: macOS refuses (EINVAL) to change it once
+/// the answer is complete and the other end closed.
+fn send(socket: &Path, req: &Request, timeout: Option<Duration>) -> Result<Option<UnixStream>> {
     let mut stream = match UnixStream::connect(socket) {
         Ok(s) => s,
         Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused) => return Ok(None),
@@ -316,7 +394,59 @@ pub fn request_within(socket: &Path, req: &Request, timeout: Option<Duration>) -
     stream.set_read_timeout(timeout)?;
     serde_json::to_writer(&mut stream, req)?;
     stream.write_all(b"\n")?;
-    stream.shutdown(std::net::Shutdown::Write)?;
+    done_writing(&stream)?;
+    Ok(Some(stream))
+}
+
+/// Closes the sending half. The app may already have answered and closed its end (a
+/// search takes milliseconds; a busy machine can hold this process longer than that
+/// between the write and here), and macOS then refuses with ENOTCONN although the whole
+/// answer is waiting to be read. That is not a failure of the request.
+fn done_writing(stream: &UnixStream) -> std::io::Result<()> {
+    match stream.shutdown(std::net::Shutdown::Write) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotConnected => Ok(()),
+        other => other,
+    }
+}
+
+/// A reply of several lines: each is handed over as it arrives, until one carries `ok`,
+/// which is returned. `limit` bounds the whole exchange (then the error is `TimedOut`).
+pub fn request_lines(
+    socket: &Path,
+    req: &Request,
+    limit: Option<Duration>,
+    mut each: impl FnMut(Value) -> Result<()>,
+) -> Result<Option<Value>> {
+    let started = std::time::Instant::now();
+    let Some(stream) = send(socket, req, limit)? else { return Ok(None) };
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    loop {
+        if let Some(limit) = limit {
+            let left = limit.checked_sub(started.elapsed()).filter(|left| !left.is_zero()).ok_or(TimedOut(limit))?;
+            // Refused only once the whole answer is here (see `send`); reading it cannot block.
+            let _ = reader.get_ref().set_read_timeout(Some(left));
+        }
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => bail!("Sift stopped answering before it was done"),
+            Ok(_) => {}
+            Err(e) => match limit.filter(|_| matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)) {
+                Some(limit) => return Err(TimedOut(limit).into()),
+                None => return Err(e.into()),
+            },
+        }
+        let value: Value = serde_json::from_str(&line).context("bad response from Sift")?;
+        if value.get("ok").is_some() {
+            return Ok(Some(value));
+        }
+        each(value)?;
+    }
+}
+
+/// Like `request`, but gives up after `timeout` (then the error is `TimedOut`).
+pub fn request_within(socket: &Path, req: &Request, timeout: Option<Duration>) -> Result<Option<Value>> {
+    let Some(stream) = send(socket, req, timeout)? else { return Ok(None) };
     let mut line = String::new();
     if let Err(e) = BufReader::new(stream).read_line(&mut line) {
         if let Some(limit) = timeout.filter(|_| matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)) {
@@ -325,4 +455,39 @@ pub fn request_within(socket: &Path, req: &Request, timeout: Option<Duration>) -
         return Err(e.into());
     }
     Ok(Some(serde_json::from_str(&line).context("bad response from Sift")?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixListener;
+
+    /// The app answered and hung up before the client got to close its sending half:
+    /// the answer must still be read, not replaced by "Socket is not connected".
+    #[test]
+    fn an_answer_that_arrived_before_the_client_finished_sending_is_still_read() {
+        let dir = std::env::temp_dir().join(format!("sift-ipc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("early.sock");
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let mut stream = stream;
+            stream.write_all(b"{\"ok\":true}\n").unwrap();
+        });
+        let mut stream = UnixStream::connect(&path).unwrap();
+        stream.write_all(b"{}\n").unwrap();
+        server.join().unwrap();
+        // The raw call is what macOS refuses here; the request path must not.
+        assert_eq!(stream.shutdown(std::net::Shutdown::Write).unwrap_err().kind(), std::io::ErrorKind::NotConnected);
+        done_writing(&stream).unwrap();
+        let mut answer = String::new();
+        BufReader::new(&stream).read_line(&mut answer).unwrap();
+        assert_eq!(answer.trim(), "{\"ok\":true}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

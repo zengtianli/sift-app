@@ -112,11 +112,11 @@ final class SettingsWindowController: NSWindowController, NSSearchFieldDelegate 
     var onIndexFolderChange: ((String?) -> Void)?
     var onSelectQuery: ((String) -> Void)?
     var onSelectSaved: (([String:String]) -> Void)?
-    var onPreferencesChange: (() -> Void)?
     var onSaveCurrentSearch: ((NSWindow?) -> Void)?
     #if APP_STORE
-    // The Store build shows this window itself (no shared「配置与更新…」window), so the language choice lives here;
-    // the logic is the shared LifecycleLanguage (本人 2026-10-18: every app's own settings offer it).
+    // The Store build shows this window itself (no shared「配置与更新…」window), so the language choice lives here, once;
+    // the logic is the shared store module StoreLanguage (store/StoreLanguage.swift, a swift-shared copy: the download
+    // build's LifecycleLanguage is in AppLifecycleUI.swift, which this target does not compile).
     private let languagePopup = NSPopUpButton()
     private let languageNote = SiftSettingsForm.detailLabel()
     private lazy var reopenButton = button(String(localized: "Reopen", table: "Settings"),#selector(reopenForLanguage))
@@ -226,12 +226,14 @@ final class SettingsWindowController: NSWindowController, NSSearchFieldDelegate 
         for toggle in [loginCheck,paused,autoRepair,autoSave,menuBar] { toggle.target = self;toggle.action = #selector(toggle(_:)) }
         loginCheck.identifier = .init("login");paused.identifier = .init("paused");autoRepair.identifier = .init("repair");autoSave.identifier = .init("save");menuBar.identifier = .init("menu")
         #if APP_STORE
-        languagePopup.addItems(withTitles:LifecycleLanguage.allCases.map(\.title));languagePopup.target = self;languagePopup.action = #selector(changedLanguage)
+        languagePopup.addItems(withTitles:StoreLanguage.allCases.map(\.title));languagePopup.target = self;languagePopup.action = #selector(changedLanguage)
         refreshLanguage()
         let language:[NSView] = [F.group(String(localized: "Language", table: "Settings"),rows:[
             F.row(String(localized: "App Language", table: "Settings"),detail:languageNote,accessory:controls([languagePopup,reopenButton]))])]
         #else
-        let language:[NSView] = [LifecycleLanguageRow.group()] // ⌘, opens this page: the shared language row comes first
+        // This page is shown inside the shared window (`groups()` → productGroups), whose first group is already the
+        // language row. A second one here showed 语言 twice in one window (本人 2026-12-01「2个语言，重复了」).
+        let language:[NSView] = []
         #endif
         page(String(localized: "General", table: "Settings"),language + [
             F.group(String(localized: "Operation", table: "Settings"),rows:[
@@ -325,7 +327,7 @@ final class SettingsWindowController: NSWindowController, NSSearchFieldDelegate 
         let inUse = HotkeySetting.state(hotkey).inUse
         let login = LoginItem.enabled
         let summary = SiftDiagnostics.summary(d)
-        let menu = UserDefaults.standard.bool(forKey:"menuBar")
+        let menu = MenuBarSetting.on
         var snapshot = [String(inUse), String(login), String(menu), summary,
                         String(d["paused"] as? Bool ?? false), String(d["auto_repair"] as? Bool ?? true),
                         String(d["auto_snapshot"] as? Bool ?? true)]
@@ -352,7 +354,7 @@ final class SettingsWindowController: NSWindowController, NSSearchFieldDelegate 
         switch sender.identifier?.rawValue {
         case "login":
             do { try LoginItem.set(sender.state == .on);report(LoginItem.status == .requiresApproval ? String(localized: "Allow Sift in Login Items in System Settings.", table: "Settings") : String(localized: "Login settings saved.", table: "Settings")) } catch { report(error.localizedDescription,failed:true) }
-        case "menu": Prefs.set(sender.state == .on,forKey:"menuBar");onPreferencesChange?();report(String(localized: "Menu bar settings saved.", table: "Settings"))
+        case "menu": MenuBarSetting.set(sender.state == .on);report(String(localized: "Menu bar settings saved.", table: "Settings"))
         default:
             let id = sender.identifier?.rawValue
             let request:[String:Any] = id == "paused" ? ["action":sender.state == .on ? "pause" : "resume"] : ["action":"set",id == "repair" ? "auto_repair" : "auto_snapshot":sender.state == .on]
@@ -451,13 +453,13 @@ final class SettingsWindowController: NSWindowController, NSSearchFieldDelegate 
     @objc private func exportStore() { guard let c = StoreConfiguration.current,!Prefs.dryRun("export settings",[]) else { return };let p = NSSavePanel();p.nameFieldStringValue = "Sift-config.json";p.beginSheetModal(for:form.window ?? window!) { r in if r == .OK,let url = p.url { do { try StoreConfiguration.exportData(c).write(to:url,options:.atomic) } catch { self.report(error.localizedDescription,failed:true) } } } }
     @objc private func importStore() { guard let c = StoreConfiguration.current,!Prefs.dryRun("import settings",[]) else { return };let p = NSOpenPanel();p.beginSheetModal(for:form.window ?? window!) { r in if r == .OK,let url = p.url { do { try StoreConfiguration.importData(Data(contentsOf:url),into:c);self.load();self.report(String(localized: "Settings imported. Previous settings were backed up.", table: "Settings")) } catch { self.report(error.localizedDescription,failed:true) } } } }
     private func refreshLanguage() {
-        languagePopup.selectItem(at:LifecycleLanguage.allCases.firstIndex(of:LifecycleLanguage.current) ?? 0)
-        let pending = LifecycleLanguage.needsRelaunch
+        languagePopup.selectItem(at:StoreLanguage.allCases.firstIndex(of:StoreLanguage.current) ?? 0)
+        let pending = StoreLanguage.needsRelaunch
         languageNote.stringValue = pending ? String(localized: "Takes effect after the app reopens.", table: "Settings") : String(localized: "Menus, windows, and system panels switch together.", table: "Settings")
         reopenButton.isHidden = !pending
     }
-    @objc private func changedLanguage() { LifecycleLanguage.set(LifecycleLanguage.allCases[max(0,languagePopup.indexOfSelectedItem)]);refreshLanguage() }
-    @objc private func reopenForLanguage() { LifecycleLanguage.relaunch() }
+    @objc private func changedLanguage() { StoreLanguage.set(StoreLanguage.allCases[max(0,languagePopup.indexOfSelectedItem)]);refreshLanguage() }
+    @objc private func reopenForLanguage() { StoreLanguage.relaunch() }
     #if APP_LIFECYCLE_KVS
     @objc private func toggleStoreCloud(_ sender:NSButton) { StoreConfiguration.current?.setEnabled(sender.state == .on) }
     #endif

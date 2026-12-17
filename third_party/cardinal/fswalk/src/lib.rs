@@ -8,7 +8,10 @@ use std::{
     num::NonZeroU64,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     time::UNIX_EPOCH,
 };
 
@@ -140,6 +143,13 @@ pub struct WalkData<'w, F: Fn() -> bool> {
     pub include_paths: &'w [PathBuf],
     /// If set, metadata will be collected for each file node(folder node will get free metadata).
     need_metadata: bool,
+    /// Paths this walk could not fully read, with why: a directory whose listing failed or
+    /// stopped part way, an entry whose type or metadata could not be read. The walk records
+    /// such a directory as empty (or as what it did list), which is indistinguishable from a
+    /// directory that really is empty, so a caller holding an older index looks here to keep
+    /// the entries it already had instead of dropping a whole subtree on a transient error.
+    /// A path that is gone (`NotFound`, `NotADirectory`) is not recorded: it is gone.
+    unreadable: Mutex<Vec<(PathBuf, ErrorKind)>>,
 }
 
 impl<F> std::fmt::Debug for WalkData<'_, F>
@@ -155,6 +165,7 @@ where
             .field("ignore_directories", &self.ignore_directories)
             .field("include_paths", &self.include_paths)
             .field("need_metadata", &self.need_metadata)
+            .field("unreadable", &self.unreadable.lock().map(|u| u.len()).unwrap_or_default())
             .finish()
     }
 }
@@ -173,6 +184,7 @@ impl<'w> WalkData<'w, fn() -> bool> {
             ignore_directories: &[],
             include_paths: &[],
             need_metadata,
+            unreadable: Mutex::new(Vec::new()),
         }
     }
 }
@@ -193,6 +205,21 @@ impl<'w, F: Fn() -> bool> WalkData<'w, F> {
             ignore_directories,
             include_paths,
             need_metadata,
+            unreadable: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Takes the paths this walk could not fully read (see the field).
+    pub fn take_unreadable(&self) -> Vec<(PathBuf, ErrorKind)> {
+        std::mem::take(&mut *self.unreadable.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    fn note_unreadable(&self, path: &Path, error: &Error) {
+        if !is_gone(error.kind()) {
+            self.unreadable
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((path.to_path_buf(), error.kind()));
         }
     }
 
@@ -267,9 +294,16 @@ pub fn walk_it<F: Fn() -> bool + Send + Sync>(walk_data: &WalkData<'_, F>) -> Op
 /// Note: this function will create a Node for the given path even if it's
 /// missing or inaccessible, but the metadata will be None in that case.
 fn walk<const PARALLEL: bool, F: Fn() -> bool + Send + Sync>(path: &Path, walk_data: &WalkData<'_, F>) -> Option<Node> {
-    let metadata = metadata_of_path(path);
+    let metadata = match lstat_retrying(path) {
+        Ok(metadata) => Some(metadata),
+        Err(e) => {
+            walk_data.note_unreadable(path, &e);
+            None
+        }
+    };
     let children = if metadata.as_ref().map(|x| x.is_dir()).unwrap_or_default() {
         walk_data.num_dirs.fetch_add(1, Ordering::Relaxed);
+        let dir = path;
         let read_dir = fs::read_dir(path);
         match read_dir {
             Ok(entries) => {
@@ -286,7 +320,13 @@ fn walk<const PARALLEL: bool, F: Fn() -> bool + Send + Sync>(path: &Path, walk_d
                                     return None;
                                 }
                                 // doesn't traverse symlink
-                                if let Ok(data) = entry.file_type() {
+                                let file_type = entry.file_type();
+                                if let Err(e) = &file_type {
+                                    // The entry is left out: what it was is unknown, so the
+                                    // directory counts as not fully read.
+                                    walk_data.note_unreadable(dir, e);
+                                }
+                                if let Ok(data) = file_type {
                                     if data.is_dir() {
                                         walk::<PARALLEL, _>(&path, walk_data)
                                     } else {
@@ -312,7 +352,11 @@ fn walk<const PARALLEL: bool, F: Fn() -> bool + Send + Sync>(path: &Path, walk_d
                                     None
                                 }
                             }
-                            Err(_) => None,
+                            // The listing stopped part way: what was not listed is unknown.
+                            Err(e) => {
+                                walk_data.note_unreadable(path, e);
+                                None
+                            }
                         }
                     };
                 let results: Vec<_> = if PARALLEL {
@@ -325,7 +369,10 @@ fn walk<const PARALLEL: bool, F: Fn() -> bool + Send + Sync>(path: &Path, walk_d
                 }
                 results.into_iter().flatten().collect()
             }
-            Err(_) => Vec::new(),
+            Err(e) => {
+                walk_data.note_unreadable(path, &e);
+                Vec::new()
+            }
         }
     } else {
         walk_data.num_files.fetch_add(1, Ordering::Relaxed);
@@ -349,6 +396,20 @@ fn walk<const PARALLEL: bool, F: Fn() -> bool + Send + Sync>(path: &Path, walk_d
 
 fn handle_error_and_retry(failed: &Error) -> bool {
     failed.kind() == std::io::ErrorKind::Interrupted
+}
+
+/// `NotFound`: the path is gone. `NotADirectory`: a directory turned into a file (or
+/// a parent did) between listing and reading it. Neither is a failure to read.
+fn is_gone(kind: ErrorKind) -> bool {
+    matches!(kind, ErrorKind::NotFound | ErrorKind::NotADirectory)
+}
+
+fn lstat_retrying(path: &Path) -> std::io::Result<Metadata> {
+    // doesn't traverse symlink
+    match path.symlink_metadata() {
+        Err(e) if handle_error_and_retry(&e) => path.symlink_metadata(),
+        result => result,
+    }
 }
 
 fn metadata_of_path(path: &Path) -> Option<Metadata> {
@@ -421,6 +482,33 @@ mod tests {
         assert_eq!(serial.num_dirs.load(Ordering::Relaxed), parallel.num_dirs.load(Ordering::Relaxed));
         let cancelled = WalkData::new(root, &ignore, &[], true, || true);
         assert!(walk_it_without_root_chain_serial(&cancelled).is_none());
+    }
+
+    #[test]
+    fn a_walk_records_what_it_could_not_read_but_not_what_is_gone() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new("fswalk_unreadable").unwrap();
+        let root = tmp.path();
+        let locked = root.join("locked");
+        fs::create_dir_all(locked.join("sub")).unwrap();
+        fs::write(root.join("open.txt"), b"x").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let readable = fs::read_dir(&locked).is_ok();
+        let walk_data = WalkData::new(root, &[], &[], true, || false);
+        let node = walk_it_without_root_chain_serial(&walk_data).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        if readable {
+            return; // running as root
+        }
+        let locked_node = node.children.iter().find(|c| &*c.name == "locked").unwrap();
+        assert!(locked_node.children.is_empty(), "an unreadable folder walks as empty");
+        assert_eq!(walk_data.take_unreadable(), vec![(locked.clone(), ErrorKind::PermissionDenied)]);
+        assert!(walk_data.take_unreadable().is_empty(), "taken once");
+
+        let gone = root.join("gone");
+        let walk_data = WalkData::new(&gone, &[], &[], true, || false);
+        walk_it_without_root_chain_serial(&walk_data).unwrap();
+        assert!(walk_data.take_unreadable().is_empty(), "a missing path is gone, not unreadable");
     }
 
     #[test]

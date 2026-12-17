@@ -40,6 +40,21 @@ pub struct SearchCache {
     rescan_count: u64,
     pub(crate) name_index: NameIndex,
     stop: &'static AtomicBool,
+    /// Paths the full walk that built this cache could not read; `keep_unread_from`
+    /// brings over what the index it replaces had there. In memory only.
+    walk_unreadable: Vec<(PathBuf, ErrorKind)>,
+    /// Directories that could not be read where entries were kept, until taken.
+    unread: Vec<UnreadDir>,
+}
+
+/// A directory a walk could not read (or read only part of), whose entries from the
+/// index before it were kept rather than dropped. Paths stay inside the cache: callers
+/// that report this get the error kind and how many entries were kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnreadDir {
+    pub kind: ErrorKind,
+    /// Entries kept directly under the directory (each with its whole subtree).
+    pub kept: usize,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -333,7 +348,57 @@ impl SearchCache {
             slab_root,
         );
         // metadata cache inits later
-        Some(Self::new(slab, last_event_id, 0, name_index, cancel))
+        let mut cache = Self::new(slab, last_event_id, 0, name_index, cancel);
+        cache.walk_unreadable = walk_data.take_unreadable();
+        Some(cache)
+    }
+
+    /// A full walk records a directory it could not read as empty. For the paths the walk
+    /// that built this cache could not read, bring over the entries `previous` (the index
+    /// this one replaces) had there and this one lacks. Permission errors are left out: a
+    /// full walk is how a folder that became unreadable for good (access withdrawn) leaves
+    /// the index, and incremental scans already keep entries across a passing denial.
+    /// Returns what was kept; it is also queued for `take_unread`.
+    pub fn keep_unread_from(&mut self, previous: &SearchCache) -> Vec<UnreadDir> {
+        let mut kept_dirs = Vec::new();
+        for (path, kind) in std::mem::take(&mut self.walk_unreadable) {
+            if kind == ErrorKind::PermissionDenied {
+                continue;
+            }
+            let (Some(to), Some(from)) = (self.node_index_for_path(&path), previous.node_index_for_path(&path)) else {
+                continue;
+            };
+            if !self.file_nodes[to].metadata.is_some() {
+                self.file_nodes[to].metadata = previous.file_nodes[from].metadata;
+            }
+            let present: HashSet<&'static str> =
+                self.file_nodes[to].children.iter().map(|&c| self.file_nodes[c].name()).collect();
+            let missing: Vec<SlabIndex> = previous.file_nodes[from].children.iter().copied()
+                .filter(|&c| !present.contains(previous.file_nodes[c].name())).collect();
+            for &child in &missing {
+                self.copy_subtree(previous, child, to);
+            }
+            if !missing.is_empty() {
+                kept_dirs.push(UnreadDir { kind, kept: missing.len() });
+            }
+        }
+        self.unread.extend_from_slice(&kept_dirs);
+        kept_dirs
+    }
+
+    fn copy_subtree(&mut self, from: &SearchCache, index: SlabIndex, parent: SlabIndex) {
+        let node = &from.file_nodes[index];
+        let copy = self.push_node(SlabNode::new(Some(parent), node.name(), node.metadata));
+        self.file_nodes[parent].add_children(copy);
+        for &child in &from.file_nodes[index].children {
+            self.copy_subtree(from, child, copy);
+        }
+    }
+
+    /// Directories that could not be read where the index kept what it had, since the
+    /// last call: incremental scans and `keep_unread_from`.
+    pub fn take_unread(&mut self) -> Vec<UnreadDir> {
+        std::mem::take(&mut self.unread)
     }
 
     fn new(
@@ -349,6 +414,8 @@ impl SearchCache {
             rescan_count,
             name_index,
             stop: cancel,
+            walk_unreadable: Vec::new(),
+            unread: Vec::new(),
         }
     }
 
@@ -372,6 +439,8 @@ impl SearchCache {
             rescan_count: 0,
             name_index: NameIndex::default(),
             stop: cancel,
+            walk_unreadable: Vec::new(),
+            unread: Vec::new(),
         }
     }
 
@@ -762,12 +831,13 @@ impl SearchCache {
         );
         // Ensure node of the path parent is existed
         let parent = self.create_node_chain(parent);
-        // Remove node(if exists) and do a full rescan
-        if let Some(&old_node) = self.file_nodes[parent]
+        // Replace the node (if it exists) with a full rescan of it
+        let old_node = self.file_nodes[parent]
             .children
             .iter()
-            .find(|&&x| path.file_name() == Some(OsStr::new(self.file_nodes[x].name())))
-        {
+            .copied()
+            .find(|&x| path.file_name() == Some(OsStr::new(self.file_nodes[x].name())));
+        if let Some(old_node) = old_node {
             // A content/metadata update at an existing leaf changes neither its
             // name nor its parent. Rebuilding the node needlessly removes and
             // reinserts its sorted name-index entry, reconstructing many paths.
@@ -780,7 +850,6 @@ impl SearchCache {
                     return Some(old_node);
                 }
             }
-            self.remove_node(old_node);
         }
         // For incremental data, we need metadata
         let walk_data = WalkData::new(
@@ -790,12 +859,91 @@ impl SearchCache {
             true,
             || self.stop.load(Ordering::Relaxed),
         );
-        fswalk::walk_it_without_root_chain_serial(&walk_data).map(|node| {
+        // Walk before touching the old subtree: a cancelled walk leaves it as it was.
+        let node = fswalk::walk_it_without_root_chain_serial(&walk_data)?;
+        let unreadable = walk_data.take_unreadable();
+        let Some(old_node) = old_node.filter(|_| !unreadable.is_empty()) else {
+            if let Some(old_node) = old_node {
+                self.remove_node(old_node);
+            }
             let node = self.create_node_slab_update_name_index_and_name_pool(Some(parent), &node);
             // Push the newly created node to the parent's children
             self.file_nodes[parent].add_children(node);
-            node
-        })
+            return Some(node);
+        };
+        Some(self.replace_keeping_unread(parent, old_node, path, &node, unreadable))
+    }
+
+    /// `scan_path_recursive` when its walk could not read some directories: replace
+    /// `old_node` with the walked `node`, but where a directory could not be read
+    /// (or was listed only in part) keep the entries the old subtree had there and the
+    /// walk did not list. A walk records an unreadable directory as empty, and dropping
+    /// its subtree would hide every file in it until the next full walk.
+    fn replace_keeping_unread(
+        &mut self,
+        parent: SlabIndex,
+        old_node: SlabIndex,
+        path: &Path,
+        node: &Node,
+        unreadable: Vec<(PathBuf, ErrorKind)>,
+    ) -> SlabIndex {
+        // What to keep, found while the old subtree is still reachable by path.
+        let mut keep = Vec::new();
+        for (dir, kind) in unreadable {
+            let (Some(old), Some(walked)) = (self.node_index_for_path(&dir), walked_node(node, path, &dir)) else {
+                continue;
+            };
+            let listed: HashSet<&str> = walked.children.iter().map(|c| &*c.name).collect();
+            let children: Vec<SlabIndex> = self.file_nodes[old].children.iter().copied()
+                .filter(|&c| !listed.contains(self.file_nodes[c].name())).collect();
+            keep.push((dir, kind, old, children));
+        }
+        // The old subtree leaves the name index first: the walked nodes have the same
+        // paths, and the index takes only one node per path.
+        self.file_nodes[parent].children.retain(|&x| x != old_node);
+        let old_subtree = self.subtree(old_node);
+        for &index in &old_subtree {
+            let removed = self.name_index.remove_index(self.file_nodes[index].name(), index);
+            assert!(removed, "inconsistent name index and node");
+        }
+        let new_node = self.create_node_slab_update_name_index_and_name_pool(Some(parent), node);
+        self.file_nodes[parent].add_children(new_node);
+        let mut moved = HashSet::new();
+        for (dir, kind, old, children) in keep {
+            let Some(new) = self.node_index_for_path(&dir) else { continue; };
+            if !self.file_nodes[new].metadata.is_some() && self.file_nodes[old].metadata.is_some() {
+                self.file_nodes[new].metadata = self.file_nodes[old].metadata;
+            }
+            for &child in &children {
+                self.file_nodes[child].set_parent(new);
+                self.file_nodes[new].children.push(child);
+                for index in self.subtree(child) {
+                    moved.insert(index);
+                    self.name_index.add_index(self.file_nodes[index].name(), index, &self.file_nodes);
+                }
+            }
+            if !children.is_empty() {
+                self.unread.push(UnreadDir { kind, kept: children.len() });
+            }
+        }
+        // The rest of the old subtree is out of the name index already; free its slots.
+        for index in old_subtree {
+            if !moved.contains(&index) {
+                self.file_nodes.try_remove(index);
+            }
+        }
+        new_node
+    }
+
+    /// `index` and every node below it.
+    fn subtree(&self, index: SlabIndex) -> Vec<SlabIndex> {
+        let mut out = Vec::new();
+        let mut stack = vec![index];
+        while let Some(current) = stack.pop() {
+            out.push(current);
+            stack.extend_from_slice(&self.file_nodes[current].children);
+        }
+        out
     }
 
     // `Self::scan_path_nonrecursive`function returns index of the constructed node.
@@ -831,10 +979,11 @@ impl SearchCache {
     where
         F: Fn() -> bool + Send + Sync,
     {
-        let Some(new_cache) = Self::walk_fs_with_walk_data(walk_data, self.stop) else {
+        let Some(mut new_cache) = Self::walk_fs_with_walk_data(walk_data, self.stop) else {
             info!("Rescan cancelled.");
             return None;
         };
+        new_cache.keep_unread_from(self);
         *self = new_cache;
         Some(())
     }
@@ -854,6 +1003,8 @@ impl SearchCache {
             info!("Rescan cancelled.");
             return;
         };
+        let mut new_cache = new_cache;
+        new_cache.keep_unread_from(self);
         *self = new_cache;
     }
 
@@ -1137,6 +1288,13 @@ fn has_selected_ancestor(path: &Path, selected: &HashSet<PathBuf>) -> bool {
 pub enum HandleFSEError {
     /// Full rescan is required.
     Rescan,
+}
+
+/// The node for `dir` in a tree walked from `root`.
+fn walked_node<'a>(node: &'a Node, root: &Path, dir: &Path) -> Option<&'a Node> {
+    dir.strip_prefix(root).ok()?.iter().try_fold(node, |current, name| {
+        current.children.iter().find(|child| OsStr::new(&*child.name) == name)
+    })
 }
 
 /// Note: This function is expected to be called with WalkData which metadata is not fetched.
@@ -4587,5 +4745,166 @@ mod tests {
         });
         let out = scan_paths(events);
         assert_eq!(out, vec![PathBuf::from("/long")]);
+    }
+
+    /// Sets a directory's permission bits and restores them when dropped, so a failed
+    /// assertion never leaves a temp directory that cannot be removed.
+    struct Mode(PathBuf, u32);
+
+    impl Mode {
+        fn set(path: &Path, mode: u32) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let old = fs::metadata(path).unwrap().permissions().mode();
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+            Mode(path.to_path_buf(), old)
+        }
+    }
+
+    impl Drop for Mode {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(self.1));
+        }
+    }
+
+    fn created(path: &Path, id: u64) -> FsEvent {
+        FsEvent { path: path.to_path_buf(), flag: EventFlag::ItemIsDir | EventFlag::ItemCreated, id }
+    }
+
+    fn found(cache: &mut SearchCache, name: &str) -> Vec<PathBuf> {
+        cache.query_files(name, CancellationToken::noop()).unwrap().unwrap()
+            .into_iter().map(|n| n.path).collect()
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_read_keeps_its_entries_until_it_is_really_gone() {
+        let temp = TempDir::new("unread_folder").unwrap();
+        let root = temp.path();
+        let folder = root.join("folder");
+        let locked = folder.join("locked");
+        fs::create_dir_all(locked.join("deep")).unwrap();
+        fs::write(locked.join("deep/kept-deep.txt"), b"x").unwrap();
+        fs::write(locked.join("kept-top.txt"), b"x").unwrap();
+        let mut cache = SearchCache::walk_fs(root);
+        let id = cache.last_event_id() + 1;
+        let fresh = folder.join("fresh.txt");
+        fs::write(&fresh, b"x").unwrap();
+        {
+            let _mode = Mode::set(&locked, 0o000);
+            if fs::read_dir(&locked).is_ok() {
+                return; // running as root: every folder is readable, nothing to test
+            }
+            cache.handle_fs_events(vec![created(&folder, id)]).unwrap();
+        }
+        assert!(cache.node_index_for_path(&fresh).is_some(), "the readable part is rescanned");
+        assert!(cache.node_index_for_path(&locked.join("deep/kept-deep.txt")).is_some(), "the unreadable subtree stays");
+        assert_eq!(found(&mut cache, "kept-top.txt"), vec![locked.join("kept-top.txt")], "and stays searchable");
+        assert_eq!(found(&mut cache, "kept-deep.txt"), vec![locked.join("deep/kept-deep.txt")]);
+        assert_eq!(cache.take_unread(), vec![UnreadDir { kind: ErrorKind::PermissionDenied, kept: 2 }]);
+        assert!(cache.take_unread().is_empty());
+
+        // Readable again: the next scan shows what is really on disk.
+        fs::remove_file(locked.join("kept-top.txt")).unwrap();
+        cache.handle_fs_events(vec![created(&folder, id + 1)]).unwrap();
+        assert!(found(&mut cache, "kept-top.txt").is_empty());
+        assert_eq!(found(&mut cache, "kept-deep.txt"), vec![locked.join("deep/kept-deep.txt")]);
+        assert!(cache.take_unread().is_empty());
+
+        // Deleted for real: the folder and everything in it leave the index.
+        fs::remove_dir_all(&locked).unwrap();
+        cache.handle_fs_events(vec![created(&folder, id + 2)]).unwrap();
+        assert!(cache.node_index_for_path(&locked).is_none());
+        assert!(found(&mut cache, "kept-deep.txt").is_empty());
+        assert!(cache.take_unread().is_empty());
+    }
+
+    #[test]
+    fn the_scanned_folder_itself_unreadable_keeps_its_entries() {
+        let temp = TempDir::new("unread_scanned").unwrap();
+        let root = temp.path();
+        let locked = root.join("locked");
+        fs::create_dir_all(locked.join("sub")).unwrap();
+        fs::write(locked.join("sub/inside.txt"), b"x").unwrap();
+        let mut cache = SearchCache::walk_fs(root);
+        let before = cache.get_total_files();
+        let id = cache.last_event_id() + 1;
+        {
+            let _mode = Mode::set(&locked, 0o000);
+            if fs::read_dir(&locked).is_ok() {
+                return;
+            }
+            cache.handle_fs_events(vec![created(&locked, id)]).unwrap();
+        }
+        assert_eq!(found(&mut cache, "inside.txt"), vec![locked.join("sub/inside.txt")]);
+        assert_eq!(cache.get_total_files(), before, "kept, not duplicated");
+        assert_eq!(cache.take_unread(), vec![UnreadDir { kind: ErrorKind::PermissionDenied, kept: 1 }]);
+    }
+
+    #[test]
+    fn a_folder_whose_entries_cannot_be_looked_up_keeps_their_subtrees() {
+        // Read but not search permission: the names list, their metadata does not.
+        let temp = TempDir::new("unread_lookup").unwrap();
+        let root = temp.path();
+        let folder = root.join("folder");
+        fs::create_dir_all(folder.join("child/grand")).unwrap();
+        fs::write(folder.join("child/grand/leaf.txt"), b"x").unwrap();
+        let mut cache = SearchCache::walk_fs(root);
+        let id = cache.last_event_id() + 1;
+        {
+            let _mode = Mode::set(&folder, 0o444);
+            if folder.join("child").symlink_metadata().is_ok() {
+                return;
+            }
+            cache.handle_fs_events(vec![created(&folder, id)]).unwrap();
+        }
+        assert_eq!(found(&mut cache, "leaf.txt"), vec![folder.join("child/grand/leaf.txt")]);
+        let child = cache.node_index_for_path(&folder.join("child")).unwrap();
+        assert_eq!(cache.node_metadata(child).unwrap().file_type_hint(), NodeFileType::Dir, "old metadata kept");
+        assert!(!cache.take_unread().is_empty());
+    }
+
+    #[test]
+    fn a_full_walk_brings_over_what_it_could_not_read_but_not_withdrawn_access() {
+        let temp = TempDir::new("unread_full_walk").unwrap();
+        let root = temp.path();
+        let flaky = root.join("flaky");
+        fs::create_dir_all(flaky.join("sub")).unwrap();
+        fs::write(flaky.join("sub/one.txt"), b"x").unwrap();
+        fs::write(flaky.join("listed.txt"), b"x").unwrap();
+        let previous = SearchCache::walk_fs(root);
+        // Stand in for a listing that failed part way: the new walk lists only listed.txt.
+        fs::remove_dir_all(flaky.join("sub")).unwrap();
+        let mut walked = SearchCache::walk_fs(root);
+        walked.walk_unreadable = vec![(flaky.clone(), ErrorKind::Interrupted)];
+        assert_eq!(walked.keep_unread_from(&previous), vec![UnreadDir { kind: ErrorKind::Interrupted, kept: 1 }]);
+        assert_eq!(found(&mut walked, "one.txt"), vec![flaky.join("sub/one.txt")]);
+        assert_eq!(found(&mut walked, "listed.txt"), vec![flaky.join("listed.txt")], "listed once, not twice");
+        assert_eq!(walked.get_total_files(), previous.get_total_files());
+        assert_eq!(walked.take_unread().len(), 1);
+        assert!(walked.keep_unread_from(&previous).is_empty(), "taken once");
+
+        // Access withdrawn: a full walk is how that folder leaves the index.
+        let mut denied = SearchCache::walk_fs(root);
+        denied.walk_unreadable = vec![(flaky.clone(), ErrorKind::PermissionDenied)];
+        assert!(denied.keep_unread_from(&previous).is_empty());
+        assert!(found(&mut denied, "one.txt").is_empty());
+    }
+
+    #[test]
+    fn a_full_walk_records_folders_it_cannot_read() {
+        let temp = TempDir::new("unread_walk_records").unwrap();
+        let root = temp.path();
+        let locked = root.join("locked");
+        fs::create_dir_all(&locked).unwrap();
+        fs::write(locked.join("a.txt"), b"x").unwrap();
+        let previous = SearchCache::walk_fs(root);
+        let _mode = Mode::set(&locked, 0o000);
+        if fs::read_dir(&locked).is_ok() {
+            return;
+        }
+        let mut walked = SearchCache::walk_fs(root);
+        assert_eq!(walked.walk_unreadable, vec![(locked.clone(), ErrorKind::PermissionDenied)]);
+        assert!(walked.keep_unread_from(&previous).is_empty());
+        assert!(found(&mut walked, "a.txt").is_empty());
     }
 }

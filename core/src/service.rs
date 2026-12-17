@@ -184,6 +184,11 @@ impl Service {
             "repair_failed": s.repair_failed.load(Ordering::Relaxed),
             "history_losses": s.history_losses.load(Ordering::Relaxed),
             "history_replays": s.history_replays.load(Ordering::Relaxed),
+            "unread": match s.unread_dirs.load(Ordering::Relaxed) {
+                0 => serde_json::Value::Null,
+                dirs => serde_json::json!({ "dirs": dirs, "kept": s.unread_kept.load(Ordering::Relaxed),
+                    "at": s.unread_at.load(Ordering::Relaxed), "error": *s.unread_error.lock().unwrap() }),
+            },
             "pending_event_batches": s.pending_event_batches.load(Ordering::Relaxed),
             "paused": s.paused.load(Ordering::Relaxed),
             "auto_repair": s.auto_repair.load(Ordering::Relaxed),

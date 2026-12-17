@@ -112,6 +112,12 @@ impl SlabNode {
         self.name_and_parent.parent()
     }
 
+    /// Moves the node under another parent with the same path (a rescan replacing
+    /// the parent node), so its name-index position is unchanged.
+    pub fn set_parent(&mut self, parent: SlabIndex) {
+        self.name_and_parent.parent = OptionSlabIndex::some(parent);
+    }
+
     pub fn file_type_hint(&self) -> NodeFileType {
         self.metadata.file_type_hint()
     }

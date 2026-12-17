@@ -119,6 +119,8 @@ login-item on|off, menu-bar on|off, diagnostics -o and feedback -o always print 
                repair_failed, history_losses, history_replays, pending_event_batches,
                last_audit:{at, before, after} (the daily check walk: entries before and
                after; null until one has run),
+               unread:{dirs, kept, at, error} (folders a walk could not read where the
+               index kept the entries it had; null until it happens),
                root, ignore_paths, include_paths, full_disk_access, login_item, app, pid,
                gui:{case_insensitive, show_folder_scope, hotkey, menu_bar}}; while Sift is not
                running: {ok:true, running:false, exit:3, snapshot, root, …, gui}
@@ -1917,6 +1919,9 @@ fn status(args: &[String]) -> Result<u8> {
             println!("background repair running: {}", yes(&v["repairing"]));
             println!("event batches not yet applied: {}", v["pending_event_batches"]);
             println!("history losses: {} (recovered by replay: {})", v["history_losses"], v["history_replays"]);
+            if let Some(dirs) = v["unread"]["dirs"].as_u64() {
+                println!("unreadable folders kept from the index: {dirs} ({} entries; {})", v["unread"]["kept"], v["unread"]["error"].as_str().unwrap_or("?"));
+            }
             println!("root: {}", v["root"].as_str().unwrap_or("?"));
             println!("skipped folders: {}, included folders: {}", v["ignore_paths"].as_array().map_or(0, Vec::len), v["include_paths"].as_array().map_or(0, Vec::len));
             println!("full disk access: {}", yes(&v["full_disk_access"]));

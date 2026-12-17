@@ -137,6 +137,15 @@ pub struct Status {
     pub audit_at: AtomicU64,
     pub audit_before: AtomicU64,
     pub audit_after: AtomicU64,
+    /// Folders a walk could not read (or listed only in part) where the index kept the
+    /// entries it had instead of dropping the subtree, since launch; the entries kept;
+    /// when the last one was, and its error kinds. No paths.
+    pub unread_dirs: AtomicU64,
+    pub unread_kept: AtomicU64,
+    pub unread_at: AtomicU64,
+    pub unread_error: Mutex<String>,
+    /// When `rebuild.log` last got an `unread` line (at most one an hour).
+    unread_logged: AtomicU64,
     pub paused: AtomicBool,
     pub auto_repair: AtomicBool,
     pub auto_snapshot: AtomicBool,
@@ -158,6 +167,27 @@ impl Status {
     fn record_walk(&self) {
         self.walks.fetch_add(1, Ordering::Relaxed);
         self.last_walk.store(unix_now(), Ordering::Relaxed);
+    }
+
+    /// Counts folders kept across a failed read; true when `rebuild.log` should get a line.
+    fn record_unread(&self, unread: &[search_cache::UnreadDir], at: u64) -> Option<String> {
+        if unread.is_empty() {
+            return None;
+        }
+        let kept: usize = unread.iter().map(|u| u.kept).sum();
+        let mut kinds: Vec<String> = unread.iter().map(|u| format!("{:?}", u.kind)).collect();
+        kinds.sort();
+        kinds.dedup();
+        let kinds = kinds.join(",");
+        self.unread_dirs.fetch_add(unread.len() as u64, Ordering::Relaxed);
+        self.unread_kept.fetch_add(kept as u64, Ordering::Relaxed);
+        self.unread_at.store(at, Ordering::Relaxed);
+        *self.unread_error.lock().unwrap() = kinds.clone();
+        let logged = self.unread_logged.load(Ordering::Relaxed);
+        (logged == 0 || at.saturating_sub(logged) >= 3600).then(|| {
+            self.unread_logged.store(at, Ordering::Relaxed);
+            format!("unread: {} folder(s) could not be read ({kinds}); kept the {kept} entries the index had", unread.len())
+        })
     }
 
     fn record_audit(&self, at: u64, before: u64, after: u64) {
@@ -922,6 +952,7 @@ impl Loop {
         if self.episode_replays == 1 { self.log_rebuild(&line); }
         self.watcher = EventWatcher::noop();
         self.start_watcher();
+        self.note_unread();
         self.status.files.store(self.cache.get_total_files(), Ordering::Relaxed);
         self.status.index_revision.fetch_add(1, Ordering::Relaxed);
     }
@@ -1154,6 +1185,7 @@ impl Loop {
             self.last_clean_id = self.cache.last_event_id();
             if self.history_done { self.replays = 0; self.episode_replays = 0; self.last_loss_id = 0; }
         }
+        self.note_unread();
         self.status
             .files
             .store(self.cache.get_total_files(), Ordering::Relaxed);
@@ -1182,8 +1214,22 @@ impl Loop {
         }
     }
 
+    /// A walk could not read some folders and the index kept what it had there:
+    /// count it in status and, at most hourly, leave a line in `rebuild.log`.
+    fn note_unread(&mut self) {
+        let unread = self.cache.take_unread();
+        if let Some(line) = self.status.record_unread(&unread, unix_now()) {
+            info!("{line}");
+            self.log_rebuild(&line);
+        }
+    }
+
     fn accept_rebuilt_cache(&mut self, cache: SearchCache) {
+        let mut cache = cache;
+        // Folders this walk could not read come over from the index it replaces.
+        cache.keep_unread_from(&self.cache);
         self.cache = cache;
+        self.note_unread();
         // The previous index has just been dropped. Its freed small blocks must
         // not remain charged to the resident app until the next full walk.
         crate::alloc::collect_unused();
@@ -1256,6 +1302,8 @@ impl Loop {
             }
             return;
         };
+        let mut cache = cache;
+        cache.keep_unread_from(&self.cache);
         if let Some(before) = audit {
             // The count moves with ordinary churn during the walk; a jump is a loss
             // nothing reported. Kept so that can be read back later.
@@ -1637,6 +1685,46 @@ mod rebuild_tests {
         let caught_up = state.cache.last_event_id();
         state.apply_events(vec![FsEvent { path: root.clone(), flag: EventFlag::HistoryDone, id: caught_up }]);
         assert!(!status.rebuild_required.load(Ordering::Relaxed) && !rebuild_marker(&state.config).exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_read_stays_searchable_and_is_counted() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("sift-unread-test-{}", std::process::id()));
+        let root = dir.join("root");
+        let folder = root.join("folder");
+        let locked = folder.join("locked");
+        std::fs::create_dir_all(locked.join("sub")).unwrap();
+        std::fs::write(locked.join("sub/still-here.txt"), "x").unwrap();
+        let config = Config { root: root.clone(), ignore_paths: vec![], include_paths: vec![], dups_exclude: vec![], support_dir: dir.clone() };
+        let status = Arc::new(Status::default());
+        let settings = Arc::new(Mutex::new(config.clone()));
+        let mut state = Loop { config, settings, cache: SearchCache::walk_fs(&root), watcher: EventWatcher::noop(), status: status.clone(),
+            history_done: true, last_activity: Instant::now(), last_flush: None,
+            recovery: RecoverySchedule::default(), pending_rebuild_commit: false, watcher_since: (0, 0), last_clean_id: 0, replays: 0, episode_replays: 0, last_loss_id: 0,
+            repair: None, host: HostLoad::default() };
+        let id = state.cache.last_event_id() + 1;
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let readable = std::fs::read_dir(&locked).is_ok();
+        if !readable {
+            state.apply_events(vec![FsEvent { path: folder.clone(), flag: EventFlag::ItemIsDir | EventFlag::ItemCreated, id }]);
+        }
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if !readable {
+            let search = |state: &mut Loop| crate::query::search(&mut state.cache, SearchQuery { directory_query: None, query: Some("still-here".into()) },
+                SearchOptions::default(), CancellationToken::noop()).unwrap().nodes.unwrap().len();
+            assert_eq!(search(&mut state), 1, "an unreadable folder keeps its entries");
+            assert_eq!((status.unread_dirs.load(Ordering::Relaxed), status.unread_kept.load(Ordering::Relaxed)), (1, 1));
+            assert_eq!(*status.unread_error.lock().unwrap(), "PermissionDenied");
+            let log = std::fs::read_to_string(dir.join("rebuild.log")).unwrap();
+            assert!(log.contains("unread: 1 folder(s)") && !log.contains("locked"), "{log}");
+            // Deleted for real: gone.
+            std::fs::remove_dir_all(&locked).unwrap();
+            state.apply_events(vec![FsEvent { path: folder.clone(), flag: EventFlag::ItemIsDir | EventFlag::ItemCreated, id: id + 1 }]);
+            assert_eq!(search(&mut state), 0);
+            assert_eq!(status.unread_dirs.load(Ordering::Relaxed), 1);
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 

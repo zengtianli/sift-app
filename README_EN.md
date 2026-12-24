@@ -4,6 +4,8 @@
 
 A native macOS file-name search app with an AppKit interface and a Rust indexing engine based on [Cardinal](https://github.com/cardisoft/cardinal). The window and the `sift` CLI share the index, query syntax, sorting and configuration.
 
+<p align="center"><img src="docs/media/demo-en.gif" width="800" alt="Sift demo: file-name results as you type, then narrow them down"></p>
+
 Search as you type, narrow searches to folders, match case, filter names, sizes and dates, and navigate with the keyboard. Results support Quick Look, revealing in Finder and moving to Trash. File-system events update the index incrementally. When events are lost, Sift keeps the usable index and shows the rebuild state.
 
 ## Installation

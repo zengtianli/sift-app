@@ -4,6 +4,8 @@
 
 原生 macOS 文件名搜索工具，使用 AppKit 界面和基于 [Cardinal](https://github.com/cardisoft/cardinal) 的 Rust 索引内核。窗口与 `sift` 命令行共用索引、查询语法、排序和配置。
 
+<p align="center"><img src="docs/media/demo-zh.gif" width="800" alt="Sift 演示：输入文件名即时出结果，再按类型和范围缩小"></p>
+
 输入即搜；支持文件夹范围、大小写、名称、大小与日期筛选，以及键盘导航、Quick Look、在 Finder 中显示和移到废纸篓。索引根据文件系统事件增量更新；发生事件缺口时保留可用索引并显示重建状态。
 
 ## 安装

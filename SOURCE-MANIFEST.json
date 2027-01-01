@@ -1,6 +1,7 @@
 {
   "files": {
     ".gitattributes": "032e8eb50b2f439424d81e3608858e184a252e30312c673918f983d20801dd41",
+    ".github/README.md": "7bb931b10b8901449ad84cb84e8711584908a8a49b2e953a88311dda64f43a7a",
     ".gitignore": "54cbc81d4a8ee3377614b75ba872a32282004003d4fa0f01b99a07b6adf2d4c4",
     "DEPENDENCIES.json": "e6a7677b495a971945e709b3bbae1e7478753ab987fab59fa67cc609ca308e22",
     "Info.plist": "dc66c278cc6a13ba176321c1aee346a2ceb73eb1d6c2f3c81ecd23f4e2bc162e",

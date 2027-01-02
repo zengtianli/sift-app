@@ -23,7 +23,7 @@ Open the DMG and drag Sift to Applications. macOS 14 or later, Apple Silicon. Si
 - The index follows file changes as they happen. It holds names only, never file contents.
 - `sift search readme --limit 20 --json` gives scripts the same results.
 
-[Website](https://app-mac-sift.tianli.cyou/) (Chinese) · [Releases](https://github.com/zengtianli/sift-app/releases) · [Report an issue](https://github.com/zengtianli/sift-app/issues)
+[Website](https://app-mac-sift.tianli.cyou/en/) · [Releases](https://github.com/zengtianli/sift-app/releases) · [Report an issue](https://github.com/zengtianli/sift-app/issues)
 
 Made by [Tianli Zeng](https://tianli.cyou/en)
 
